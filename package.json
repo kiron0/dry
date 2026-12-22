@@ -65,7 +65,7 @@
       },
       {
         "command": "dry.openSettingsUI",
-        "title": "Open Settings UI",
+        "title": "Open Settings",
         "category": "DRY",
         "icon": "$(gear)"
       },
@@ -93,7 +93,7 @@
       "dry": [
         {
           "id": "dry.reportView",
-          "name": "DRY Report",
+          "name": "Report",
           "icon": "media/dry.svg"
         }
       ]

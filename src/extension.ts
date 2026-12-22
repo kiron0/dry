@@ -23,11 +23,11 @@ function isScannableDocument(document: vscode.TextDocument): boolean {
 export function activate(context: vscode.ExtensionContext): void {
   const diagnostics = new DryDiagnosticsPublisher();
   const scanner = new DuplicateScanner(() => getDryConfig());
-  const refactor = new DryRefactorService();
   const reportProvider = new DryReportProvider();
   const statusBar = new DryStatusBarController();
 
   const log = vscode.window.createOutputChannel("DRY", { log: true });
+  const refactor = new DryRefactorService((error) => log.error(error instanceof Error ? error : String(error)));
 
   const treeView = vscode.window.createTreeView("dry.reportView", {
     treeDataProvider: reportProvider,
@@ -140,16 +140,21 @@ export function activate(context: vscode.ExtensionContext): void {
         line <= occurrence.endLine,
     );
 
-  const resolveTarget = (
+  const resolveTarget = async (
     source: ReportNode | string | undefined,
     kind?: "exact",
     uri?: vscode.Uri,
     line?: number,
-  ): { cluster: DuplicateCluster; occurrence: DuplicateOccurrence } | undefined => {
+  ): Promise<{ cluster: DuplicateCluster; occurrence: DuplicateOccurrence } | undefined> => {
     if (typeof source === "string") {
-      const cluster = scanner.getClusterById(source);
+      let cluster = scanner.getClusterById(source);
       if (!cluster) {
-        vscode.window.showWarningMessage("DRY: cluster not found. Run scan again.");
+        await runScan();
+        cluster = scanner.getClusterById(source);
+      }
+
+      if (!cluster) {
+        vscode.window.showWarningMessage("DRY: This duplicate no longer exists.");
         return undefined;
       }
 
@@ -187,7 +192,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const commandExtract = vscode.commands.registerCommand(
     "dry.extractToFunction",
     async (source?: ReportNode | string, anchorUri?: vscode.Uri) => {
-      const target = resolveTarget(source, "exact");
+      const target = await resolveTarget(source, "exact");
       if (!target) {
         return;
       }
@@ -204,7 +209,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const commandMove = vscode.commands.registerCommand(
     "dry.moveToSharedUtil",
     async (source?: ReportNode | string) => {
-      const target = resolveTarget(source, "exact");
+      const target = await resolveTarget(source, "exact");
       if (!target) {
         return;
       }
@@ -217,7 +222,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const commandCompare = vscode.commands.registerCommand(
     "dry.compareDuplicates",
     async (source?: ReportNode | string, uri?: vscode.Uri, line?: number) => {
-      const target = resolveTarget(source, undefined, uri, line);
+      const target = await resolveTarget(source, undefined, uri, line);
       if (target) {
         await compareOccurrences(target.cluster, target.occurrence);
       }
@@ -227,7 +232,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const commandIgnoreBlock = vscode.commands.registerCommand(
     "dry.ignoreBlock",
     async (source?: ReportNode | string, uri?: vscode.Uri, line?: number) => {
-      const target = resolveTarget(source, undefined, uri, line);
+      const target = await resolveTarget(source, undefined, uri, line);
       if (target) {
         await ignoreBlock(target.occurrence);
         await runScan();

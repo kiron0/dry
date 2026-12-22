@@ -1,6 +1,8 @@
 # Changelog
 
-## 1.1.0
+All notable changes to this extension are listed here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [1.1.0] - 2026-12-22
 
 ### Added
 
@@ -25,6 +27,7 @@
 - Imports are no longer inserted in the middle of a statement.
 - Import blocks, license headers, and declaration files are not reported.
 - Files changed outside VS Code are picked up.
+- An action used right after an edit scans again instead of failing.
 - A file in overlapping workspace folders is no longer reported as a duplicate of itself.
 
 ### Performance

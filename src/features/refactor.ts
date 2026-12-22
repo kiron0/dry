@@ -302,7 +302,10 @@ function findExistingFunction(
   return undefined;
 }
 
-async function runRefactor(action: () => Promise<string | undefined>): Promise<void> {
+async function runRefactor(
+  action: () => Promise<string | undefined>,
+  reportError: (error: unknown) => void,
+): Promise<void> {
   try {
     const message = await action();
     if (message) {
@@ -314,7 +317,7 @@ async function runRefactor(action: () => Promise<string | undefined>): Promise<v
       return;
     }
 
-    console.error("DRY refactor failed", error);
+    reportError(error);
     vscode.window.showErrorMessage("DRY: The refactor failed. No files were changed.");
   }
 }
@@ -326,6 +329,8 @@ function assertExact(cluster: DuplicateCluster): void {
 }
 
 export class DryRefactorService {
+  constructor(private readonly reportError: (error: unknown) => void = () => undefined) {}
+
   async extractToFunction(cluster: DuplicateCluster, anchorUri: vscode.Uri): Promise<void> {
     await runRefactor(async () => {
       assertExact(cluster);
@@ -361,7 +366,7 @@ export class DryRefactorService {
       }
 
       return `DRY: Extracted ${occurrences.length} duplicate blocks to ${name}().`;
-    });
+    }, this.reportError);
   }
 
   async moveToSharedUtil(cluster: DuplicateCluster): Promise<void> {
@@ -441,6 +446,6 @@ export class DryRefactorService {
       }
 
       return `DRY: Moved ${count} duplicate blocks to ${name}().`;
-    });
+    }, this.reportError);
   }
 }

@@ -224,4 +224,16 @@ describe("extension smoke", () => {
       expect(commandHandlers.has(command) || command === "dry.openSettingsUI").toBe(true);
     }
   });
+
+  it("scans again when an action refers to an outdated duplicate", async () => {
+    const { activate } = await import("../../src/extension");
+    const vscode = await import("vscode");
+    activate({ subscriptions: [] as Disposable[] } as never);
+    await vi.waitFor(() => expect(updateReport).toHaveBeenCalled());
+    scanWorkspace.mockClear();
+
+    await commandHandlers.get("dry.moveToSharedUtil")?.("exact:old");
+    expect(scanWorkspace).toHaveBeenCalledTimes(1);
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith("DRY: This duplicate no longer exists.");
+  });
 });

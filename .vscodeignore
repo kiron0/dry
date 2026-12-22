@@ -24,3 +24,5 @@ node_modules/typescript/README.md
 node_modules/typescript/SECURITY.md
 .github/**
 vitest.config.ts
+CONTRIBUTING.md
+media/readme/**
