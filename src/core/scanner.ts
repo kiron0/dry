@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
+
 import * as vscode from "vscode";
 
-import { normalizeForExact, normalizeForStructure, isMeaningfulBlock, simpleHash } from "./normalize";
+import { parseFile, type LineInterner, type LineSequence, type ParsedFile } from "./file-lines";
+import { minMeaningfulLength } from "./normalize";
 import type {
   DetectionKind,
   DryConfig,
@@ -10,189 +13,367 @@ import type {
   FileDuplicationStat,
 } from "./types";
 
-type Candidate = {
-  kind: DetectionKind;
-  key: string;
-  occurrence: DuplicateOccurrence;
+const maxScanBytes = 1_500_000;
+const maxScanLines = 8000;
+const readBatchSize = 16;
+const positionStride = 2 ** 20;
+const maxBlockingMs = 12;
+const internerSlack = 50_000;
+
+type CachedFile = {
+  token: string;
+  parsed: ParsedFile | undefined;
 };
 
-function getOrCreateCandidateBucket(
-  map: Map<string, Candidate[]>,
-  key: string,
-): Candidate[] {
-  const existing = map.get(key);
-  if (existing) {
-    return existing;
-  }
+type ScannedFile = {
+  uri: vscode.Uri;
+  parsed: ParsedFile;
+};
 
-  const created: Candidate[] = [];
-  map.set(key, created);
-  return created;
+type DraftOccurrence = {
+  file: number;
+  startLine: number;
+  endLine: number;
+};
+
+type DraftCluster = {
+  id: string;
+  key: string;
+  kind: DetectionKind;
+  occurrences: DraftOccurrence[];
+  lineSpan: number;
+  scoreImpact: number;
+};
+
+type Buckets = Map<string, number | number[]>;
+
+export function createEmptyReport(): DryReport {
+  return {
+    generatedAt: 0,
+    projectScore: 100,
+    totalDuplicatedLines: 0,
+    clusters: [],
+    fileStats: [],
+  };
 }
 
-function getOrCreateLineBucket(map: Map<string, Set<number>>, key: string): Set<number> {
-  const existing = map.get(key);
-  if (existing) {
-    return existing;
-  }
-
-  const created = new Set<number>();
-  map.set(key, created);
-  return created;
+function hashKey(value: string): string {
+  return createHash("sha1").update(value).digest("hex").slice(0, 16);
 }
 
-function overlaps(a: DuplicateOccurrence, b: DuplicateOccurrence): boolean {
-  if (a.uri.toString() !== b.uri.toString()) {
+function createYielder(): () => Promise<void> {
+  let sliceStart = Date.now();
+
+  return async () => {
+    if (Date.now() - sliceStart < maxBlockingMs) {
+      return;
+    }
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    sliceStart = Date.now();
+  };
+}
+
+function fileOf(position: number): number {
+  return Math.floor(position / positionStride);
+}
+
+function indexOf(position: number): number {
+  return position % positionStride;
+}
+
+function windowKey(sequence: LineSequence, start: number, size: number): string | undefined {
+  if (start < 0 || start + size > sequence.ids.length) {
+    return undefined;
+  }
+
+  let weight = 0;
+  let key = "";
+
+  for (let index = start; index < start + size; index += 1) {
+    const id = sequence.ids[index]!;
+    if (id < 0) {
+      return undefined;
+    }
+
+    weight += sequence.weights[index]!;
+    key += `${id},`;
+  }
+
+  return weight >= minMeaningfulLength ? key : undefined;
+}
+
+function addToBuckets(buckets: Buckets, sequence: LineSequence, file: number, size: number): void {
+  for (let start = 0; start + size <= sequence.ids.length; start += 1) {
+    const key = windowKey(sequence, start, size);
+    if (key === undefined) {
+      continue;
+    }
+
+    const position = file * positionStride + start;
+    const existing = buckets.get(key);
+
+    if (existing === undefined) {
+      buckets.set(key, position);
+    } else if (typeof existing === "number") {
+      buckets.set(key, [existing, position]);
+    } else {
+      existing.push(position);
+    }
+  }
+}
+
+function sharesLine(sequences: LineSequence[], positions: number[], offset: number): boolean {
+  let expected: number | undefined;
+
+  for (const position of positions) {
+    const id = sequences[fileOf(position)]!.ids[indexOf(position) + offset];
+    if (id === undefined || id < 0 || (expected !== undefined && id !== expected)) {
+      return false;
+    }
+
+    expected = id;
+  }
+
+  return true;
+}
+
+function continuesPreviousBucket(
+  buckets: Buckets,
+  sequences: LineSequence[],
+  positions: number[],
+  size: number,
+): boolean {
+  if (!sharesLine(sequences, positions, -1)) {
     return false;
   }
 
-  return a.startLine <= b.endLine && b.startLine <= a.endLine;
-}
+  let previousKey: string | undefined;
 
-function createRange(document: vscode.TextDocument, startLine: number, endLineInclusive: number): vscode.Range {
-  const endText = document.lineAt(endLineInclusive).text;
-  return new vscode.Range(startLine, 0, endLineInclusive, endText.length);
-}
-
-function buildCandidates(document: vscode.TextDocument, config: DryConfig): Candidate[] {
-  const lines = document.getText().split(/\r?\n/);
-  const maxLines = Math.min(config.maxLines, lines.length);
-  const results: Candidate[] = [];
-
-  for (let size = config.minLines; size <= maxLines; size += 1) {
-    for (let start = 0; start + size <= lines.length; start += 1) {
-      const end = start + size;
-      const snippet = lines.slice(start, end).join("\n");
-      if (!isMeaningfulBlock(snippet)) {
-        continue;
-      }
-
-      const exactKey = normalizeForExact(snippet);
-      if (exactKey.length === 0) {
-        continue;
-      }
-
-      const occurrence: DuplicateOccurrence = {
-        uri: document.uri,
-        range: createRange(document, start, end - 1),
-        startLine: start,
-        endLine: end - 1,
-        text: snippet,
-      };
-
-      results.push({ kind: "exact", key: exactKey, occurrence });
-
-      if (config.enableNormalizedDetection) {
-        const normalizedKey = normalizeForStructure(snippet);
-        if (normalizedKey.length > 0 && normalizedKey !== exactKey) {
-          results.push({ kind: "normalized", key: normalizedKey, occurrence });
-        }
-      }
+  for (const position of positions) {
+    const key = windowKey(sequences[fileOf(position)]!, indexOf(position) - 1, size);
+    if (key === undefined || (previousKey !== undefined && key !== previousKey)) {
+      return false;
     }
+
+    previousKey = key;
   }
 
-  return results;
+  const previous = previousKey === undefined ? undefined : buckets.get(previousKey);
+  return Array.isArray(previous) && previous.length === positions.length;
 }
 
-function dedupeOverlappingOccurrences(input: DuplicateOccurrence[]): DuplicateOccurrence[] {
-  const sorted = [...input].sort((a, b) => {
-    if (a.uri.toString() !== b.uri.toString()) {
-      return a.uri.toString().localeCompare(b.uri.toString());
+function collectOccurrences(
+  sequences: LineSequence[],
+  positions: number[],
+  offset: number,
+  length: number,
+): DraftOccurrence[] {
+  const occurrences: DraftOccurrence[] = [];
+
+  for (const position of positions) {
+    const file = fileOf(position);
+    const start = indexOf(position) + offset;
+    const { lines } = sequences[file]!;
+    const startLine = lines[start]!;
+    const endLine = lines[start + length - 1]!;
+    const last = occurrences[occurrences.length - 1];
+
+    if (last && last.file === file && startLine <= last.endLine) {
+      continue;
     }
 
-    if (a.startLine !== b.startLine) {
-      return a.startLine - b.startLine;
+    occurrences.push({ file, startLine, endLine });
+  }
+
+  return occurrences;
+}
+
+function buildClusters(
+  kind: DetectionKind,
+  sequences: LineSequence[],
+  positions: number[],
+  config: DryConfig,
+): DraftCluster[] {
+  let left = 0;
+  while (sharesLine(sequences, positions, left - 1)) {
+    left -= 1;
+  }
+
+  let right = config.minLines;
+  while (sharesLine(sequences, positions, right)) {
+    right += 1;
+  }
+
+  const clusters: DraftCluster[] = [];
+  const reference = sequences[fileOf(positions[0]!)]!;
+  const referenceStart = indexOf(positions[0]!);
+
+  for (let offset = left; right - offset >= config.minLines; offset += config.maxLines) {
+    const length = Math.min(config.maxLines, right - offset);
+    const key = windowKey(reference, referenceStart + offset, length);
+    if (key === undefined) {
+      continue;
     }
 
-    return b.endLine - a.endLine;
+    const occurrences = collectOccurrences(sequences, positions, offset, length);
+    if (occurrences.length < 2) {
+      continue;
+    }
+
+    const content = reference.values
+      .slice(referenceStart + offset, referenceStart + offset + length)
+      .join("\n");
+    const multiplier = kind === "exact" ? 1.2 : 1;
+
+    clusters.push({
+      id: `${kind}:${hashKey(content)}`,
+      key: content,
+      kind,
+      occurrences,
+      lineSpan: length,
+      scoreImpact: Math.round(length * (occurrences.length - 1) * multiplier),
+    });
+  }
+
+  return clusters;
+}
+
+function clusterContains(outer: DraftCluster, inner: DraftCluster): boolean {
+  if (inner.kind === "exact" && outer.kind === "normalized") {
+    return false;
+  }
+
+  if (inner.occurrences.length > outer.occurrences.length) {
+    return false;
+  }
+
+  return inner.occurrences.every((innerOccurrence) =>
+    outer.occurrences.some(
+      (outerOccurrence) =>
+        outerOccurrence.file === innerOccurrence.file &&
+        innerOccurrence.startLine >= outerOccurrence.startLine &&
+        innerOccurrence.endLine <= outerOccurrence.endLine,
+    ),
+  );
+}
+
+async function dropNestedClusters(
+  clusters: Iterable<DraftCluster>,
+  yieldIfNeeded: () => Promise<void>,
+): Promise<DraftCluster[]> {
+  const ordered = [...clusters].sort((a, b) => {
+    if (a.kind !== b.kind) {
+      return a.kind === "exact" ? -1 : 1;
+    }
+
+    return b.lineSpan - a.lineSpan || b.scoreImpact - a.scoreImpact;
   });
 
-  const kept: DuplicateOccurrence[] = [];
-  for (const occurrence of sorted) {
-    const hasOverlap = kept.some((existing) => overlaps(existing, occurrence));
-    if (!hasOverlap) {
-      kept.push(occurrence);
+  const kept: DraftCluster[] = [];
+  const keptByFile = new Map<number, DraftCluster[]>();
+
+  for (const cluster of ordered) {
+    await yieldIfNeeded();
+
+    const neighbours = keptByFile.get(cluster.occurrences[0]!.file) ?? [];
+    if (neighbours.some((existing) => clusterContains(existing, cluster))) {
+      continue;
+    }
+
+    kept.push(cluster);
+
+    for (const file of new Set(cluster.occurrences.map((occurrence) => occurrence.file))) {
+      const bucket = keptByFile.get(file);
+      if (bucket) {
+        bucket.push(cluster);
+      } else {
+        keptByFile.set(file, [cluster]);
+      }
     }
   }
 
   return kept;
 }
 
-function computeProjectScore(totalDuplicatedLines: number, clusterCount: number): number {
-  const penalty = Math.min(95, Math.round(totalDuplicatedLines * 0.8 + clusterCount * 2));
-  return Math.max(5, 100 - penalty);
+function computeProjectScore(duplicatedLines: number, totalLines: number): number {
+  if (duplicatedLines === 0 || totalLines === 0) {
+    return 100;
+  }
+
+  const score = Math.round(100 * (1 - duplicatedLines / totalLines));
+  return Math.min(99, Math.max(0, score));
 }
 
-function computeFileStats(clusters: DuplicateCluster[]): FileDuplicationStat[] {
-  const lineBuckets = new Map<string, Set<number>>();
-  const clusterCountByFile = new Map<string, number>();
-  const uriByKey = new Map<string, vscode.Uri>();
+function computeFileStats(clusters: DraftCluster[], files: ScannedFile[]): FileDuplicationStat[] {
+  const linesByFile = new Map<number, Set<number>>();
+  const clusterCountByFile = new Map<number, number>();
 
   for (const cluster of clusters) {
-    const filesSeenForCluster = new Set<string>();
+    const seen = new Set<number>();
 
-    for (const occurrence of cluster.occurrences) {
-      const key = occurrence.uri.toString();
-      uriByKey.set(key, occurrence.uri);
-      const bucket = getOrCreateLineBucket(lineBuckets, key);
-      for (let line = occurrence.startLine; line <= occurrence.endLine; line += 1) {
-        bucket.add(line);
+    for (const { file, startLine, endLine } of cluster.occurrences) {
+      const lines = linesByFile.get(file) ?? new Set<number>();
+      linesByFile.set(file, lines);
+      for (let line = startLine; line <= endLine; line += 1) {
+        lines.add(line);
       }
 
-      if (!filesSeenForCluster.has(key)) {
-        filesSeenForCluster.add(key);
-        clusterCountByFile.set(key, (clusterCountByFile.get(key) ?? 0) + 1);
+      if (!seen.has(file)) {
+        seen.add(file);
+        clusterCountByFile.set(file, (clusterCountByFile.get(file) ?? 0) + 1);
       }
     }
   }
 
-  const stats: FileDuplicationStat[] = [];
-  for (const [key, lines] of lineBuckets.entries()) {
-    const uri = uriByKey.get(key);
-    if (!uri) continue;
-
-    stats.push({
-      uri,
+  return [...linesByFile]
+    .map(([file, lines]) => ({
+      uri: files[file]!.uri,
       duplicatedLines: lines.size,
-      clusterCount: clusterCountByFile.get(key) ?? 0,
-    });
-  }
+      clusterCount: clusterCountByFile.get(file) ?? 0,
+    }))
+    .sort((a, b) => b.duplicatedLines - a.duplicatedLines);
+}
 
-  stats.sort((a, b) => b.duplicatedLines - a.duplicatedLines);
-  return stats;
+function toOccurrence(draft: DraftOccurrence, files: ScannedFile[]): DuplicateOccurrence {
+  const { uri, parsed } = files[draft.file]!;
+  const lines = parsed.source.slice(draft.startLine, draft.endLine + 1);
+
+  return {
+    uri,
+    range: new vscode.Range(draft.startLine, 0, draft.endLine, lines[lines.length - 1]?.length ?? 0),
+    startLine: draft.startLine,
+    endLine: draft.endLine,
+    text: lines.join("\n"),
+  };
 }
 
 export class DuplicateScanner {
-  private report: DryReport = {
-    generatedAt: Date.now(),
-    projectScore: 100,
-    totalDuplicatedLines: 0,
-    clusters: [],
-    fileStats: [],
-  };
-
-  private readonly onDidUpdateReportEmitter = new vscode.EventEmitter<DryReport>();
+  private report: DryReport = createEmptyReport();
+  private readonly cache = new Map<string, CachedFile>();
+  private interner: LineInterner = new Map();
+  private internerBaseline = 0;
 
   constructor(private readonly getConfig: () => DryConfig) {}
-
-  public readonly onDidUpdateReport = this.onDidUpdateReportEmitter.event;
-
-  getReport(): DryReport {
-    return this.report;
-  }
 
   getClusterById(clusterId: string): DuplicateCluster | undefined {
     return this.report.clusters.find((cluster) => cluster.id === clusterId);
   }
 
-  findClusterAt(uri: vscode.Uri, range: vscode.Range): { cluster: DuplicateCluster; occurrence: DuplicateOccurrence } | undefined {
-    for (const cluster of this.report.clusters) {
-      for (const occurrence of cluster.occurrences) {
-        if (occurrence.uri.toString() !== uri.toString()) {
-          continue;
-        }
+  findClusterAt(
+    uri: vscode.Uri,
+    range: vscode.Range,
+    kind?: DetectionKind,
+  ): { cluster: DuplicateCluster; occurrence: DuplicateOccurrence } | undefined {
+    const uriKey = uri.toString();
 
-        if (occurrence.range.intersection(range)) {
+    for (const cluster of this.report.clusters) {
+      if (kind && cluster.kind !== kind) {
+        continue;
+      }
+
+      for (const occurrence of cluster.occurrences) {
+        if (occurrence.uri.toString() === uriKey && occurrence.range.intersection(range)) {
           return { cluster, occurrence };
         }
       }
@@ -203,67 +384,176 @@ export class DuplicateScanner {
 
   async scanWorkspace(): Promise<DryReport> {
     const config = this.getConfig();
-    const files = await vscode.workspace.findFiles("**/*.{js,jsx,ts,tsx}", config.excludeGlob);
-    const grouped = new Map<string, Candidate[]>();
+    const yieldIfNeeded = createYielder();
+    const files = await this.loadFiles(config, yieldIfNeeded);
+    const drafts = new Map<string, DraftCluster>();
 
-    for (const file of files) {
-      const document = await vscode.workspace.openTextDocument(file);
-      const candidates = buildCandidates(document, config);
-
-      for (const candidate of candidates) {
-        const key = `${candidate.kind}::${candidate.key}`;
-        const bucket = getOrCreateCandidateBucket(grouped, key);
-        bucket.push(candidate);
-      }
+    await this.detect("exact", files, config, drafts, yieldIfNeeded);
+    if (config.enableNormalizedDetection) {
+      await this.detect("normalized", files, config, drafts, yieldIfNeeded);
     }
 
-    const clusters: DuplicateCluster[] = [];
-
-    for (const [bucketKey, candidates] of grouped.entries()) {
-      if (candidates.length < 2) {
-        continue;
-      }
-
-      const occurrences = dedupeOverlappingOccurrences(candidates.map((candidate) => candidate.occurrence));
-      if (occurrences.length < 2) {
-        continue;
-      }
-
-      const [kind] = bucketKey.split("::") as [DetectionKind];
-      const lineSpan = occurrences[0] ? occurrences[0].endLine - occurrences[0].startLine + 1 : 0;
-      const multiplier = kind === "exact" ? 1.2 : 1;
-      const scoreImpact = Math.round(lineSpan * (occurrences.length - 1) * multiplier);
-      const clusterId = `${kind}:${simpleHash(bucketKey)}`;
-
-      clusters.push({
-        id: clusterId,
-        key: bucketKey,
-        kind,
-        occurrences,
-        lineSpan,
-        scoreImpact,
-      });
-    }
-
-    clusters.sort((a, b) => b.scoreImpact - a.scoreImpact);
-
-    const fileStats = computeFileStats(clusters);
+    const clusters = (await dropNestedClusters(drafts.values(), yieldIfNeeded)).sort(
+      (a, b) => b.scoreImpact - a.scoreImpact,
+    );
+    const fileStats = computeFileStats(clusters, files);
     const totalDuplicatedLines = fileStats.reduce((sum, file) => sum + file.duplicatedLines, 0);
-    const projectScore = computeProjectScore(totalDuplicatedLines, clusters.length);
+    const totalLines = files.reduce((sum, file) => sum + file.parsed.source.length, 0);
 
     this.report = {
       generatedAt: Date.now(),
-      projectScore,
+      projectScore: computeProjectScore(totalDuplicatedLines, totalLines),
       totalDuplicatedLines,
-      clusters,
+      clusters: clusters.map((cluster) => ({
+        ...cluster,
+        occurrences: cluster.occurrences.map((occurrence) => toOccurrence(occurrence, files)),
+      })),
       fileStats,
     };
 
-    this.onDidUpdateReportEmitter.fire(this.report);
     return this.report;
   }
 
   dispose(): void {
-    this.onDidUpdateReportEmitter.dispose();
+    this.cache.clear();
+    this.interner.clear();
+  }
+
+  private async detect(
+    kind: DetectionKind,
+    files: ScannedFile[],
+    config: DryConfig,
+    drafts: Map<string, DraftCluster>,
+    yieldIfNeeded: () => Promise<void>,
+  ): Promise<void> {
+    const sequences = files.map((file) => file.parsed[kind]);
+    const buckets: Buckets = new Map();
+
+    for (let file = 0; file < sequences.length; file += 1) {
+      await yieldIfNeeded();
+      addToBuckets(buckets, sequences[file]!, file, config.minLines);
+    }
+
+    for (const positions of buckets.values()) {
+      if (typeof positions === "number") {
+        continue;
+      }
+
+      await yieldIfNeeded();
+
+      if (continuesPreviousBucket(buckets, sequences, positions, config.minLines)) {
+        continue;
+      }
+
+      for (const cluster of buildClusters(kind, sequences, positions, config)) {
+        const existing = drafts.get(cluster.id);
+        if (!existing || existing.occurrences.length < cluster.occurrences.length) {
+          drafts.set(cluster.id, cluster);
+        }
+      }
+    }
+  }
+
+  private async loadFiles(
+    config: DryConfig,
+    yieldIfNeeded: () => Promise<void>,
+  ): Promise<ScannedFile[]> {
+    const uris = (await vscode.workspace.findFiles("**/*.{js,jsx,ts,tsx}", config.excludeGlob)).filter(
+      (uri) => !uri.path.endsWith(".d.ts"),
+    );
+    const openDocuments = new Map(
+      (vscode.workspace.textDocuments ?? []).map((document) => [document.uri.toString(), document]),
+    );
+
+    this.resetInternerIfBloated();
+
+    const files: ScannedFile[] = [];
+    const liveKeys = new Set<string>();
+
+    for (let index = 0; index < uris.length; index += readBatchSize) {
+      const batch = uris.slice(index, index + readBatchSize);
+      const parsedBatch = await Promise.all(
+        batch.map((uri) => this.loadFile(uri, openDocuments.get(uri.toString()))),
+      );
+
+      for (let item = 0; item < batch.length; item += 1) {
+        const uri = batch[item]!;
+        const parsed = parsedBatch[item];
+        liveKeys.add(uri.toString());
+        if (parsed) {
+          files.push({ uri, parsed });
+        }
+      }
+
+      await yieldIfNeeded();
+    }
+
+    for (const key of this.cache.keys()) {
+      if (!liveKeys.has(key)) {
+        this.cache.delete(key);
+      }
+    }
+
+    this.internerBaseline ||= this.interner.size;
+    return files;
+  }
+
+  private async loadFile(
+    uri: vscode.Uri,
+    openDocument: vscode.TextDocument | undefined,
+  ): Promise<ParsedFile | undefined> {
+    const key = uri.toString();
+
+    if (openDocument) {
+      const token = `open:${openDocument.version}`;
+      const cached = this.cache.get(key);
+      if (cached?.token === token) {
+        return cached.parsed;
+      }
+
+      return this.store(key, token, openDocument.getText());
+    }
+
+    try {
+      const stat = await vscode.workspace.fs.stat(uri);
+      const token = `disk:${stat.mtime}:${stat.size}`;
+      const cached = this.cache.get(key);
+      if (cached?.token === token) {
+        return cached.parsed;
+      }
+
+      if (stat.size > maxScanBytes) {
+        return this.store(key, token, undefined);
+      }
+
+      const data = await vscode.workspace.fs.readFile(uri);
+      return this.store(key, token, new TextDecoder().decode(data));
+    } catch {
+      this.cache.delete(key);
+      return undefined;
+    }
+  }
+
+  private store(key: string, token: string, text: string | undefined): ParsedFile | undefined {
+    const parsed =
+      text === undefined || text.length > maxScanBytes
+        ? undefined
+        : parseFile(text, this.interner, maxScanLines);
+    this.cache.set(key, { token, parsed });
+    return parsed;
+  }
+
+  private resetInternerIfBloated(): void {
+    if (this.interner.size <= this.internerBaseline * 2 + internerSlack) {
+      return;
+    }
+
+    if (this.internerBaseline === 0) {
+      return;
+    }
+
+    this.cache.clear();
+    this.interner = new Map();
+    this.internerBaseline = 0;
   }
 }

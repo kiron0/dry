@@ -1,7 +1,7 @@
 {
   "name": "dry",
   "displayName": "DRY",
-  "description": "Detect duplicate code and refactor it before it becomes debt.",
+  "description": "Don't Repeat Yourself: find duplicate JavaScript and TypeScript, then refactor it before it becomes debt.",
   "icon": "media/dry.png",
   "version": "1.0.2",
   "publisher": "thk",
@@ -67,7 +67,7 @@
         {
           "id": "dry",
           "title": "DRY",
-          "icon": "media/dry.png"
+          "icon": "media/dry.svg"
         }
       ]
     },
@@ -76,7 +76,7 @@
         {
           "id": "dry.reportView",
           "name": "DRY Report",
-          "icon": "media/dry.png"
+          "icon": "media/dry.svg"
         }
       ]
     },
@@ -84,18 +84,18 @@
       "title": "DRY",
       "properties": {
         "dry.minLines": {
-          "type": "number",
+          "type": "integer",
           "default": 4,
           "minimum": 3,
           "maximum": 20,
-          "description": "Minimum line length for duplicate block detection."
+          "description": "Minimum number of code lines in a duplicate block. Blank lines do not count."
         },
         "dry.maxLines": {
-          "type": "number",
+          "type": "integer",
           "default": 12,
-          "minimum": 4,
+          "minimum": 3,
           "maximum": 60,
-          "description": "Maximum line length for duplicate block detection."
+          "description": "Maximum number of code lines in one reported block. Longer duplicates are split."
         },
         "dry.enableNormalizedDetection": {
           "type": "boolean",
@@ -108,10 +108,18 @@
           "description": "Glob pattern to exclude files from DRY scanning."
         }
       }
+    },
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "dry.openOccurrence",
+          "when": "false"
+        }
+      ]
     }
   },
   "scripts": {
-    "compile": "tsc -p ./",
+    "compile": "node -e \"fs.rmSync('out',{recursive:true,force:true})\" && tsc -p ./",
     "lint": "tsc --noEmit -p ./",
     "watch": "tsc -w -p ./",
     "test": "vitest run",
@@ -119,13 +127,21 @@
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
     "test:smoke": "vitest run tests/smoke",
-    "vscode:prepublish": "npm run compile",
-    "package": "vsce package --no-yarn"
+    "vscode:prepublish": "npm run lint && npm test && npm run compile",
+    "package": "npx @vscode/vsce package"
+  },
+  "dependencies": {
+    "typescript": "^5.9.3"
   },
   "devDependencies": {
     "@types/node": "^25.3.3",
     "@types/vscode": "^1.109.0",
-    "typescript": "^5.9.3",
     "vitest": "^4.0.18"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": false
   }
 }

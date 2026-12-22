@@ -28,8 +28,10 @@ function buildRelatedInfo(
   cluster: DuplicateCluster,
   target: DuplicateOccurrence,
 ): vscode.DiagnosticRelatedInformation[] {
+  const targetKey = target.uri.toString();
+
   return cluster.occurrences
-    .filter((occurrence) => occurrence.uri.toString() !== target.uri.toString() || occurrence.startLine !== target.startLine)
+    .filter((occurrence) => occurrence.uri.toString() !== targetKey || occurrence.startLine !== target.startLine)
     .slice(0, 6)
     .map(
       (occurrence) =>
@@ -67,6 +69,13 @@ function publishDiagnostics(collection: vscode.DiagnosticCollection, report: Dry
   }
 }
 
+const scannableLanguages = new Set(["javascript", "javascriptreact", "typescript", "typescriptreact"]);
+const ignoredPath = /\/(?:node_modules|\.git)\//;
+
+function isScannableDocument(document: vscode.TextDocument): boolean {
+  return document.uri.scheme === "file" && scannableLanguages.has(document.languageId);
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const diagnostics = vscode.languages.createDiagnosticCollection("dry");
   const scanner = new DuplicateScanner(() => getDryConfig());
@@ -80,17 +89,18 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   let refreshTimer: NodeJS.Timeout | undefined;
-  const scheduleScan = (): void => {
+  let activeScan: Promise<boolean> | undefined;
+  let queuedScan: Promise<boolean> | undefined;
+  let queuedToast = false;
+
+  const cancelScheduledScan = (): void => {
     if (refreshTimer) {
       clearTimeout(refreshTimer);
+      refreshTimer = undefined;
     }
-
-    refreshTimer = setTimeout(() => {
-      void runScan();
-    }, 450);
   };
 
-  const runScan = async (showToast = false): Promise<void> => {
+  const performScan = async (showToast: boolean): Promise<boolean> => {
     try {
       const config = getDryConfig();
       const report = await scanner.scanWorkspace();
@@ -103,10 +113,42 @@ export function activate(context: vscode.ExtensionContext): void {
           `DRY scan complete: score ${report.projectScore}/100, ${report.clusters.length} clusters.`,
         );
       }
+
+      return true;
     } catch (error) {
       console.error("DRY scan failed", error);
-      vscode.window.showErrorMessage("DRY scan failed. Check the console for details.");
+      if (showToast) {
+        vscode.window.showErrorMessage("DRY scan failed. Check the console for details.");
+      }
+      return false;
     }
+  };
+
+  const runScan = (showToast = false): Promise<boolean> => {
+    cancelScheduledScan();
+
+    if (!activeScan) {
+      activeScan = performScan(showToast).finally(() => {
+        activeScan = undefined;
+      });
+      return activeScan;
+    }
+
+    queuedToast ||= showToast;
+    queuedScan ??= activeScan.then(() => {
+      const toast = queuedToast;
+      queuedScan = undefined;
+      queuedToast = false;
+      return runScan(toast);
+    });
+    return queuedScan;
+  };
+
+  const scheduleScan = (): void => {
+    cancelScheduledScan();
+    refreshTimer = setTimeout(() => {
+      void runScan();
+    }, 900);
   };
 
   const commandScan = vscode.commands.registerCommand("dry.scanWorkspace", async () => {
@@ -123,18 +165,29 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   );
 
-  const commandExtract = vscode.commands.registerCommand(
-    "dry.extractToFunction",
-    async (clusterId: string, anchorUri?: vscode.Uri) => {
+  const resolveCluster = (clusterId: string | undefined): DuplicateCluster | undefined => {
+    if (clusterId) {
       const cluster = scanner.getClusterById(clusterId);
       if (!cluster) {
         vscode.window.showWarningMessage("DRY: cluster not found. Run scan again.");
-        return;
       }
+      return cluster;
+    }
 
+    const editor = vscode.window.activeTextEditor;
+    const match = editor && scanner.findClusterAt(editor.document.uri, editor.selection, "exact");
+    if (!match) {
+      vscode.window.showWarningMessage("DRY: place the cursor inside an exact duplicate first.");
+    }
+    return match?.cluster;
+  };
+
+  const commandExtract = vscode.commands.registerCommand(
+    "dry.extractToFunction",
+    async (clusterId?: string, anchorUri?: vscode.Uri) => {
+      const cluster = resolveCluster(clusterId);
       const uri = anchorUri ?? vscode.window.activeTextEditor?.document.uri;
-      if (!uri) {
-        vscode.window.showWarningMessage("DRY: open a file with duplicate diagnostics first.");
+      if (!cluster || !uri) {
         return;
       }
 
@@ -143,20 +196,22 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   );
 
-  const commandMove = vscode.commands.registerCommand("dry.moveToSharedUtil", async (clusterId: string) => {
-    const cluster = scanner.getClusterById(clusterId);
-    if (!cluster) {
-      vscode.window.showWarningMessage("DRY: cluster not found. Run scan again.");
-      return;
-    }
+  const commandMove = vscode.commands.registerCommand(
+    "dry.moveToSharedUtil",
+    async (clusterId?: string) => {
+      const cluster = resolveCluster(clusterId);
+      if (!cluster) {
+        return;
+      }
 
-    await refactor.moveToSharedUtil(cluster);
-    await runScan();
-  });
+      await refactor.moveToSharedUtil(cluster);
+      await runScan();
+    },
+  );
 
   const commandResetSettings = vscode.commands.registerCommand("dry.resetSettings", async () => {
     await updateDryConfig(defaultDryConfig);
-    await runScan(true);
+    await runScan();
     vscode.window.showInformationMessage("DRY settings reset to defaults.");
   });
 
@@ -200,7 +255,7 @@ export function activate(context: vscode.ExtensionContext): void {
         enableNormalizedDetection: !current.enableNormalizedDetection,
       };
       await updateDryConfig(next);
-      await runScan(true);
+      await runScan();
       vscode.window.showInformationMessage(
         `DRY normalized detection ${next.enableNormalizedDetection ? "enabled" : "disabled"}.`,
       );
@@ -213,7 +268,6 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   const settingsUi = registerSettingsUiCommand(
-    context,
     () => getDryConfig(),
     async (settings) => {
       await updateDryConfig(settings);
@@ -221,7 +275,9 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     async (settings) => {
       await updateDryConfig(settings);
-      await runScan(true);
+      if (!(await runScan(true))) {
+        throw new Error("Scan failed");
+      }
     },
   );
 
@@ -238,6 +294,13 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   );
 
+  const fileWatcher = vscode.workspace.createFileSystemWatcher("**/*.{js,jsx,ts,tsx}");
+  const onFileEvent = (uri: vscode.Uri): void => {
+    if (!ignoredPath.test(uri.path)) {
+      scheduleScan();
+    }
+  };
+
   const subscriptions: vscode.Disposable[] = [
     diagnostics,
     scanner,
@@ -252,17 +315,26 @@ export function activate(context: vscode.ExtensionContext): void {
     commandQuickOptions,
     settingsUi,
     codeActions,
-    vscode.workspace.onDidChangeTextDocument(() => scheduleScan()),
-    vscode.workspace.onDidOpenTextDocument(() => scheduleScan()),
-    vscode.workspace.onDidSaveTextDocument(() => scheduleScan()),
-    vscode.workspace.onDidDeleteFiles(() => scheduleScan()),
-    vscode.workspace.onDidCreateFiles(() => scheduleScan()),
-    vscode.workspace.onDidRenameFiles(() => scheduleScan()),
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      if (event.contentChanges.length > 0 && isScannableDocument(event.document)) {
+        scheduleScan();
+      }
+    }),
+    vscode.workspace.onDidDeleteFiles(scheduleScan),
+    vscode.workspace.onDidRenameFiles(scheduleScan),
+    vscode.workspace.onDidChangeWorkspaceFolders(scheduleScan),
+    fileWatcher,
+    fileWatcher.onDidCreate(onFileEvent),
+    fileWatcher.onDidChange(onFileEvent),
+    fileWatcher.onDidDelete(onFileEvent),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("dry")) {
         scheduleScan();
       }
     }),
+    {
+      dispose: cancelScheduledScan,
+    },
   ];
 
   context.subscriptions.push(...subscriptions);

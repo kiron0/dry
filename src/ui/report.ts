@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 
+import { createEmptyReport } from "../core/scanner";
 import type { DryReport, DuplicateCluster, FileDuplicationStat } from "../core/types";
 
 type Node =
@@ -9,13 +10,7 @@ type Node =
   | { type: "file"; stat: FileDuplicationStat };
 
 export class DryReportProvider implements vscode.TreeDataProvider<Node> {
-  private report: DryReport = {
-    generatedAt: Date.now(),
-    projectScore: 100,
-    totalDuplicatedLines: 0,
-    clusters: [],
-    fileStats: [],
-  };
+  private report: DryReport = createEmptyReport();
 
   private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<Node | undefined | void>();
   readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
@@ -35,16 +30,18 @@ export class DryReportProvider implements vscode.TreeDataProvider<Node> {
 
     if (element.type === "section") {
       const item = new vscode.TreeItem(element.label, vscode.TreeItemCollapsibleState.Expanded);
+      item.id = `section:${element.key}`;
       item.iconPath = new vscode.ThemeIcon(element.key === "clusters" ? "layers" : "file-directory");
       return item;
     }
 
     if (element.type === "cluster") {
       const item = new vscode.TreeItem(
-        `${element.cluster.occurrences.length} occurrences - ${element.cluster.lineSpan} lines`,
+        `${element.cluster.occurrences.length} occurrences, ${element.cluster.lineSpan} lines`,
         vscode.TreeItemCollapsibleState.None,
       );
 
+      item.id = `cluster:${element.cluster.id}`;
       item.description = `${element.cluster.kind} | impact ${element.cluster.scoreImpact}`;
       item.iconPath = new vscode.ThemeIcon(element.cluster.kind === "exact" ? "warning" : "info");
 
@@ -64,6 +61,7 @@ export class DryReportProvider implements vscode.TreeDataProvider<Node> {
       vscode.workspace.asRelativePath(element.stat.uri, false),
       vscode.TreeItemCollapsibleState.None,
     );
+    item.id = `file:${element.stat.uri.toString()}`;
     item.description = `${element.stat.duplicatedLines} dup lines`;
     item.iconPath = new vscode.ThemeIcon("file");
     item.command = {
@@ -76,6 +74,10 @@ export class DryReportProvider implements vscode.TreeDataProvider<Node> {
 
   getChildren(element?: Node): Node[] {
     if (!element) {
+      if (this.report.generatedAt === 0) {
+        return [{ type: "score", label: "Scanning workspace", description: "" }];
+      }
+
       return [
         {
           type: "score",

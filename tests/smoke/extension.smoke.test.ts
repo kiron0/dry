@@ -52,6 +52,13 @@ vi.mock("vscode", () => ({
     onDidCreateFiles: vi.fn(() => noopDisposable()),
     onDidRenameFiles: vi.fn(() => noopDisposable()),
     onDidChangeConfiguration: vi.fn(() => noopDisposable()),
+    onDidChangeWorkspaceFolders: vi.fn(() => noopDisposable()),
+    createFileSystemWatcher: vi.fn(() => ({
+      ...noopDisposable(),
+      onDidCreate: vi.fn(() => noopDisposable()),
+      onDidChange: vi.fn(() => noopDisposable()),
+      onDidDelete: vi.fn(() => noopDisposable()),
+    })),
   },
   commands: {
     registerCommand,
@@ -164,6 +171,34 @@ describe("extension smoke", () => {
 
     expect(showInformationMessage).toHaveBeenCalledWith(
       expect.stringContaining("DRY scan complete: score 97/100"),
+    );
+  });
+
+  it("waits for a queued scan before resolving", async () => {
+    let finishFirst: () => void = () => undefined;
+    scanWorkspace.mockImplementationOnce(
+      () => new Promise((resolve) => (finishFirst = () => resolve(mockReport))),
+    );
+    const { activate } = await import("../../src/extension");
+    activate({ subscriptions: [] as Disposable[] } as never);
+
+    const queued = commandHandlers.get("dry.scanWorkspace")?.() as Promise<void>;
+    expect(scanWorkspace).toHaveBeenCalledTimes(1);
+
+    finishFirst();
+    await queued;
+    expect(scanWorkspace).toHaveBeenCalledTimes(2);
+    expect(showInformationMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains how to use a refactor command without a selection", async () => {
+    const { activate } = await import("../../src/extension");
+    const vscode = await import("vscode");
+    activate({ subscriptions: [] as Disposable[] } as never);
+
+    await commandHandlers.get("dry.extractToFunction")?.();
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
+      "DRY: place the cursor inside an exact duplicate first.",
     );
   });
 });

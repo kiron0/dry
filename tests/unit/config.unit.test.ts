@@ -10,9 +10,11 @@ const getConfiguration = vi.fn(() => ({
 vi.mock("vscode", () => ({
   workspace: {
     getConfiguration,
+    workspaceFolders: [{ uri: { toString: () => "file:///workspace" } }],
   },
   ConfigurationTarget: {
     Workspace: "workspace",
+    Global: "global",
   },
 }));
 
@@ -36,6 +38,18 @@ describe("core/config", () => {
     expect(normalized.maxLines).toBe(3);
     expect(normalized.enableNormalizedDetection).toBe(defaultDryConfig.enableNormalizedDetection);
     expect(normalized.excludeGlob).toBe(defaultDryConfig.excludeGlob);
+  });
+
+  it("falls back for non-finite line values", async () => {
+    const { normalizeDryConfig, defaultDryConfig } = await import("../../src/core/config");
+
+    const normalized = normalizeDryConfig({
+      minLines: Number.NaN,
+      maxLines: Number.POSITIVE_INFINITY,
+    });
+
+    expect(normalized.minLines).toBe(defaultDryConfig.minLines);
+    expect(normalized.maxLines).toBe(defaultDryConfig.maxLines);
   });
 
   it("reads config through vscode workspace settings", async () => {

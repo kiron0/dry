@@ -17,14 +17,18 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
+function toFiniteInt(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : fallback;
+}
+
 export function normalizeDryConfig(input: Partial<DryConfig>): DryConfig {
   const minLines = clamp(
-    Math.trunc(input.minLines ?? defaultDryConfig.minLines),
+    toFiniteInt(input.minLines, defaultDryConfig.minLines),
     minSupportedLines,
     20,
   );
   const maxLines = clamp(
-    Math.trunc(input.maxLines ?? defaultDryConfig.maxLines),
+    toFiniteInt(input.maxLines, defaultDryConfig.maxLines),
     minLines,
     maxSupportedLines,
   );
@@ -62,9 +66,14 @@ export async function updateDryConfig(
 ): Promise<void> {
   const cfg = vscode.workspace.getConfiguration("dry");
   const normalized = normalizeDryConfig(nextConfig);
+  const hasWorkspace = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
+  const effectiveTarget =
+    target === vscode.ConfigurationTarget.Workspace && !hasWorkspace
+      ? vscode.ConfigurationTarget.Global
+      : target;
 
-  await cfg.update("minLines", normalized.minLines, target);
-  await cfg.update("maxLines", normalized.maxLines, target);
-  await cfg.update("enableNormalizedDetection", normalized.enableNormalizedDetection, target);
-  await cfg.update("excludeGlob", normalized.excludeGlob, target);
+  await cfg.update("minLines", normalized.minLines, effectiveTarget);
+  await cfg.update("maxLines", normalized.maxLines, effectiveTarget);
+  await cfg.update("enableNormalizedDetection", normalized.enableNormalizedDetection, effectiveTarget);
+  await cfg.update("excludeGlob", normalized.excludeGlob, effectiveTarget);
 }

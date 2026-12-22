@@ -1,43 +1,15 @@
+import { randomBytes } from "node:crypto";
+
 import * as vscode from "vscode";
 
 import { defaultDryConfig, normalizeDryConfig } from "../core/config";
 import type { DryConfig } from "../core/types";
 
 function getNonce(): string {
-  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  let value = "";
-  for (let i = 0; i < 32; i += 1) {
-    value += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return value;
+  return randomBytes(16).toString("hex");
 }
 
-function parseExcludeGlobToLines(glob: string): string[] {
-  const trimmed = glob.trim();
-  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    return trimmed
-      .slice(1, -1)
-      .split(",")
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0);
-  }
-
-  return trimmed.length > 0 ? [trimmed] : [];
-}
-
-function linesToExcludeGlob(lines: string[]): string {
-  const clean = lines.map((line) => line.trim()).filter((line) => line.length > 0);
-  if (clean.length === 0) {
-    return defaultDryConfig.excludeGlob;
-  }
-  if (clean.length === 1) {
-    return clean[0]!;
-  }
-
-  return `{${clean.join(",")}}`;
-}
-
-function renderSettingsWebview(webview: vscode.Webview, settings: DryConfig): string {
+function renderSettingsWebview(settings: DryConfig): string {
   const nonce = getNonce();
   const boot = JSON.stringify(settings).replace(/</g, "\\u003c");
 
@@ -46,334 +18,380 @@ function renderSettingsWebview(webview: vscode.Webview, settings: DryConfig): st
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
-  <title>DRY Settings UI</title>
-  <style>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
+  <title>DRY settings</title>
+  <style nonce="${nonce}">
     :root {
-      --bg-a: #04101d;
-      --bg-b: #031224;
-      --panel: rgba(6, 16, 29, 0.92);
-      --line: rgba(89, 112, 138, 0.35);
-      --text: #ecf6ff;
-      --muted: #93a9bf;
-      --gold: #c2ad49;
-      --cyan: #1fd4c2;
-      --blue: #3aa0ff;
+      --accent: #4da8ff;
+      --accent-hover: #74bbff;
+      --on-accent: #05090f;
+      --text-1: var(--vscode-foreground);
+      --text-2: var(--vscode-descriptionForeground);
+      --divider: var(--vscode-widget-border, var(--vscode-panel-border, rgb(128 128 128 / 25%)));
+      --surface: var(--vscode-editorWidget-background);
+      --focus: var(--vscode-focusBorder);
+      --ease: cubic-bezier(0.16, 1, 0.3, 1);
     }
+    .vscode-light, .vscode-high-contrast-light { --accent: #0a6abf; --accent-hover: #07579f; --on-accent: #ffffff; }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      color: var(--text);
-      background:
-        radial-gradient(80rem 45rem at -20% -20%, rgba(58, 160, 255, 0.22), transparent 65%),
-        radial-gradient(70rem 35rem at 120% 110%, rgba(31, 212, 194, 0.2), transparent 60%),
-        linear-gradient(140deg, var(--bg-a), var(--bg-b));
-      font-family: "Avenir Next", "Segoe UI", sans-serif;
-      min-height: 100vh;
-      padding: 16px;
+      padding: 40px 24px;
+      color: var(--text-1);
+      background: var(--vscode-editor-background);
+      font-family: var(--vscode-font-family);
+      font-size: 14px;
+      line-height: 22px;
     }
-    .shell {
-      margin: 0 auto;
-      width: min(980px, 100%);
-      border: 1px solid var(--line);
-      border-radius: 14px;
-      background: var(--panel);
-      overflow: hidden;
-    }
-    .head {
-      padding: 14px 20px;
-      border-bottom: 1px solid var(--line);
-      color: #9fc4e7;
-      font-family: Consolas, monospace;
-    }
-    .body { padding: 22px; }
-    h1 {
-      margin: 0 0 18px;
-      font-size: 2rem;
-      color: #50b5ff;
-      letter-spacing: 0.2px;
-    }
-    h1 span { color: #9ab4cb; font-size: 1.45rem; font-weight: 500; margin-left: 8px; }
-    .grid {
+    main { max-width: 720px; margin: 0 auto; }
+    h1 { margin: 0; font-size: 32px; font-weight: 500; line-height: 40px; letter-spacing: -0.02em; }
+    .intro { margin: 8px 0 24px; color: var(--text-2); }
+    .intro strong { color: var(--text-1); }
+    .panel { border: 1px solid var(--divider); border-radius: 14px; background: var(--surface); overflow: hidden; }
+    .field {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 14px;
+      grid-template-columns: minmax(0, 1fr) 240px;
+      gap: 8px 32px;
+      align-items: center;
+      padding: 20px;
     }
-    .card {
-      border: 1px solid var(--line);
-      border-radius: 12px;
-      padding: 16px;
-      background: rgba(7, 20, 35, 0.75);
-    }
-    .full { grid-column: 1 / -1; }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-    .title { margin: 0; font-size: 1.1rem; font-weight: 700; }
-    .hint { margin: 8px 0 0; color: var(--muted); font-size: 0.96rem; line-height: 1.35; }
-    .badge {
-      color: #49c4ff;
-      border: 1px solid rgba(58, 160, 255, 0.35);
-      background: rgba(58, 160, 255, 0.12);
-      border-radius: 8px;
-      font-size: 0.82rem;
-      padding: 3px 9px;
-      font-family: Consolas, monospace;
-    }
+    .field + .field { border-top: 1px solid var(--divider); }
+    .field.stacked { grid-template-columns: minmax(0, 1fr); }
+    .label { display: block; font-weight: 500; }
+    .hint { margin: 2px 0 0; color: var(--text-2); font-size: 13px; line-height: 20px; }
+    .range { display: flex; align-items: center; gap: 12px; }
+    .range output { min-width: 2ch; text-align: right; font-family: var(--vscode-editor-font-family); font-variant-numeric: tabular-nums; }
+    input[type="range"] { flex: 1; min-width: 0; height: 24px; margin: 0; accent-color: var(--accent); }
     .switch {
-      width: 54px; height: 30px; border-radius: 999px;
-      border: 1px solid rgba(194, 173, 73, 0.55);
-      background: rgba(194, 173, 73, 0.22);
-      position: relative; cursor: pointer;
+      justify-self: end;
+      position: relative;
+      width: 40px;
+      height: 24px;
+      min-height: 0;
+      padding: 0;
+      border: 1px solid var(--vscode-checkbox-border, var(--divider));
+      border-radius: 12px;
+      background: var(--vscode-checkbox-background, transparent);
     }
-    .switch .dot {
-      position: absolute; top: 3px; left: 3px;
-      width: 22px; height: 22px; border-radius: 50%;
-      background: #f5f5f5; transition: transform 140ms ease;
+    .switch::after {
+      content: "";
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: var(--text-2);
+      transition: transform 160ms var(--ease);
     }
-    .switch.on .dot { transform: translateX(24px); }
-    .range-line { margin-top: 8px; }
-    input[type="range"] { width: 100%; accent-color: var(--cyan); }
+    .switch[aria-checked="true"] { border-color: var(--accent); background: var(--accent); }
+    .switch[aria-checked="true"]::after { background: var(--on-accent); transform: translateX(16px); }
     textarea {
       width: 100%;
-      min-height: 132px;
+      min-height: 156px;
+      padding: 12px;
       resize: vertical;
-      background: rgba(2, 11, 21, 0.85);
-      color: #c9def2;
-      border: 1px solid var(--line);
+      border: 1px solid var(--vscode-input-border, var(--divider));
       border-radius: 10px;
-      padding: 11px 12px;
-      font-family: Consolas, monospace;
-      font-size: 0.92rem;
-      line-height: 1.45;
-      margin-top: 10px;
+      color: var(--vscode-input-foreground);
+      background: var(--vscode-input-background);
+      font-family: var(--vscode-editor-font-family);
+      font-size: 13px;
+      line-height: 22px;
     }
-    .actions { margin-top: 16px; display: flex; gap: 10px; flex-wrap: wrap; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 20px; }
     button {
-      border: 1px solid transparent;
+      min-height: 40px;
+      padding: 0 16px;
+      border: 0;
       border-radius: 10px;
-      padding: 10px 14px;
+      color: var(--vscode-button-secondaryForeground);
+      background: var(--vscode-button-secondaryBackground);
       font: inherit;
-      font-weight: 700;
+      font-weight: 500;
       cursor: pointer;
+      transition: background-color 160ms var(--ease);
     }
-    .save { color: #f4d867; background: rgba(194, 173, 73, 0.16); border-color: rgba(194, 173, 73, 0.4); }
-    .reset { color: #95afc7; background: rgba(255, 255, 255, 0.03); border-color: rgba(148, 170, 195, 0.33); }
-    .scan { color: #58b8ff; background: rgba(58, 160, 255, 0.12); border-color: rgba(58, 160, 255, 0.45); }
-    .status { margin-left: auto; color: var(--muted); font-size: 0.9rem; }
-    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+    button:hover { background: var(--vscode-button-secondaryHoverBackground); }
+    button.primary { color: var(--on-accent); background: var(--accent); }
+    button.primary:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.6; cursor: default; }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    .status { margin-left: auto; color: var(--text-2); }
+    .vscode-high-contrast button, .vscode-high-contrast-light button { border: 1px solid var(--vscode-contrastBorder); }
+    @media (max-width: 560px) {
+      .field:not(.toggle) { grid-template-columns: minmax(0, 1fr); }
+      .field.toggle { grid-template-columns: minmax(0, 1fr) auto; }
+    }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
   </style>
 </head>
 <body>
-  <div class="shell">
-    <div class="head">DRY: Settings UI</div>
-    <div class="body">
-      <h1>DRY <span>Settings Dashboard</span></h1>
-      <div class="grid">
-        <section class="card">
-          <div class="row">
-            <p class="title">Enable Normalized Detection</p>
-            <button id="toggleNormalized" type="button" class="switch"><span class="dot"></span></button>
-          </div>
-          <p class="hint">Detect near-duplicates by normalizing comments, literals, and identifiers</p>
-        </section>
-        <section class="card">
-          <div class="row"><p class="title">Min Lines</p><span id="minLinesValue" class="badge"></span></div>
-          <div class="range-line"><input id="minLines" type="range" min="3" max="20" step="1" /></div>
-          <p class="hint">Minimum block size to consider as duplicate</p>
-        </section>
-        <section class="card">
-          <div class="row"><p class="title">Max Lines</p><span id="maxLinesValue" class="badge"></span></div>
-          <div class="range-line"><input id="maxLines" type="range" min="4" max="60" step="1" /></div>
-          <p class="hint">Maximum block size scanned per window</p>
-        </section>
-        <section class="card">
-          <div class="row">
-            <p class="title">Exclude Glob</p>
-            <span class="badge">active</span>
-          </div>
-          <p class="hint">Skip generated/output folders during workspace scans</p>
-        </section>
-        <section class="card full">
-          <p class="title">Excluded Paths</p>
-          <textarea id="excludeLines" spellcheck="false"></textarea>
-        </section>
+  <main>
+    <h1>DRY settings</h1>
+    <p class="intro"><strong>D</strong>on’t <strong>R</strong>epeat <strong>Y</strong>ourself. Choose what counts as a duplicate and which files are scanned.</p>
+    <div class="panel">
+      <div class="field toggle">
+        <div>
+          <span class="label" id="normalizedLabel">Find renamed copies</span>
+          <p class="hint" id="normalizedHint">Also match blocks that differ only in comments, literals, or names.</p>
+        </div>
+        <button id="toggleNormalized" type="button" class="switch" role="switch" aria-labelledby="normalizedLabel" aria-describedby="normalizedHint"></button>
       </div>
-      <div class="actions">
-        <button class="save" id="saveBtn" type="button">Save Settings</button>
-        <button class="reset" id="resetBtn" type="button">Reset Defaults</button>
-        <button class="scan" id="scanBtn" type="button">Scan Workspace</button>
-        <span id="status" class="status"></span>
+      <div class="field">
+        <div>
+          <label class="label" for="minLines">Minimum lines</label>
+          <p class="hint" id="minHint">Shorter blocks are ignored. Blank lines do not count.</p>
+        </div>
+        <div class="range">
+          <input id="minLines" type="range" min="3" max="20" step="1" aria-describedby="minHint" />
+          <output id="minLinesValue" for="minLines"></output>
+        </div>
+      </div>
+      <div class="field">
+        <div>
+          <label class="label" for="maxLines">Maximum lines</label>
+          <p class="hint" id="maxHint">Longer duplicates are split into blocks of this size.</p>
+        </div>
+        <div class="range">
+          <input id="maxLines" type="range" min="3" max="60" step="1" aria-describedby="maxHint" />
+          <output id="maxLinesValue" for="maxLines"></output>
+        </div>
+      </div>
+      <div class="field stacked">
+        <div>
+          <label class="label" for="excludeLines">Excluded paths</label>
+          <p class="hint" id="excludeHint">One glob per line. Leave empty to use the defaults.</p>
+        </div>
+        <textarea id="excludeLines" spellcheck="false" aria-describedby="excludeHint"></textarea>
       </div>
     </div>
-  </div>
+    <div class="actions">
+      <button class="primary" id="saveBtn" type="button">Save</button>
+      <button id="scanBtn" type="button">Save and scan</button>
+      <button id="resetBtn" type="button">Reset to defaults</button>
+      <span id="status" class="status" role="status"></span>
+    </div>
+  </main>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     const defaults = ${JSON.stringify(defaultDryConfig).replace(/</g, "\\u003c")};
-    let state = ${boot};
+    const draft = vscode.getState();
+    let state = draft || ${boot};
+    let isDirty = Boolean(draft);
+    let statusTimer;
 
+    const byId = (id) => document.getElementById(id);
     const ui = {
-      toggleNormalized: document.getElementById("toggleNormalized"),
-      minLines: document.getElementById("minLines"),
-      maxLines: document.getElementById("maxLines"),
-      minLinesValue: document.getElementById("minLinesValue"),
-      maxLinesValue: document.getElementById("maxLinesValue"),
-      excludeLines: document.getElementById("excludeLines"),
-      saveBtn: document.getElementById("saveBtn"),
-      resetBtn: document.getElementById("resetBtn"),
-      scanBtn: document.getElementById("scanBtn"),
-      status: document.getElementById("status"),
+      toggleNormalized: byId("toggleNormalized"),
+      minLines: byId("minLines"),
+      maxLines: byId("maxLines"),
+      minLinesValue: byId("minLinesValue"),
+      maxLinesValue: byId("maxLinesValue"),
+      excludeLines: byId("excludeLines"),
+      saveBtn: byId("saveBtn"),
+      resetBtn: byId("resetBtn"),
+      scanBtn: byId("scanBtn"),
+      status: byId("status"),
     };
+
+    function splitTopLevel(value) {
+      const parts = [];
+      let depth = 0;
+      let current = "";
+      for (const char of value) {
+        if (char === "," && depth === 0) {
+          parts.push(current);
+          current = "";
+          continue;
+        }
+        if (char === "{") depth += 1;
+        if (char === "}") depth -= 1;
+        if (depth < 0) return null;
+        current += char;
+      }
+      parts.push(current);
+      return parts.map((part) => part.trim()).filter(Boolean);
+    }
 
     function parseExcludeGlob(glob) {
       const value = String(glob || "").trim();
-      if (value.startsWith("{") && value.endsWith("}")) {
-        return value.slice(1, -1).split(",").map((x) => x.trim()).filter(Boolean);
-      }
-      return value ? [value] : [];
+      const inner = value.startsWith("{") && value.endsWith("}") ? splitTopLevel(value.slice(1, -1)) : null;
+      return inner || (value ? [value] : []);
     }
 
     function toExcludeGlob(lines) {
-      const clean = lines.map((x) => x.trim()).filter(Boolean);
+      const clean = lines.map((line) => line.trim()).filter(Boolean);
       if (clean.length === 0) return defaults.excludeGlob;
-      if (clean.length === 1) return clean[0];
-      return "{" + clean.join(",") + "}";
+      return clean.length === 1 ? clean[0] : "{" + clean.join(",") + "}";
     }
 
-    function render() {
-      ui.toggleNormalized.classList.toggle("on", !!state.enableNormalizedDetection);
+    function renderValues() {
+      ui.toggleNormalized.setAttribute("aria-checked", String(Boolean(state.enableNormalizedDetection)));
       ui.minLines.value = String(state.minLines);
       ui.maxLines.value = String(state.maxLines);
       ui.minLinesValue.textContent = String(state.minLines);
       ui.maxLinesValue.textContent = String(state.maxLines);
+    }
+
+    function render() {
+      renderValues();
       ui.excludeLines.value = parseExcludeGlob(state.excludeGlob).join("\\n");
     }
 
-    function clampRanges() {
-      const min = Math.max(3, Math.min(20, Number(ui.minLines.value || "4")));
-      let max = Math.max(4, Math.min(60, Number(ui.maxLines.value || "12")));
-      if (max < min) max = min;
-      state.minLines = min;
-      state.maxLines = max;
-      ui.minLines.value = String(min);
-      ui.maxLines.value = String(max);
-      ui.minLinesValue.textContent = String(min);
-      ui.maxLinesValue.textContent = String(max);
+    function markDirty() {
+      isDirty = true;
+      vscode.setState(state);
+      showStatus("Not saved", true);
     }
 
-    function collect() {
-      clampRanges();
-      return {
-        minLines: state.minLines,
-        maxLines: state.maxLines,
-        enableNormalizedDetection: !!state.enableNormalizedDetection,
-        excludeGlob: toExcludeGlob(ui.excludeLines.value.split(/\\r?\\n/)),
-      };
+    function accept(settings) {
+      state = settings;
+      isDirty = false;
+      vscode.setState(undefined);
+      render();
     }
 
-    function flash(text) {
+    function showStatus(text, isPersistent) {
+      clearTimeout(statusTimer);
       ui.status.textContent = text;
-      setTimeout(() => {
-        if (ui.status.textContent === text) ui.status.textContent = "";
-      }, 1800);
+      if (!isPersistent) {
+        statusTimer = setTimeout(() => { ui.status.textContent = ""; }, 2400);
+      }
+    }
+
+    function setBusy(isBusy) {
+      ui.saveBtn.disabled = isBusy;
+      ui.scanBtn.disabled = isBusy;
+      ui.resetBtn.disabled = isBusy;
+    }
+
+    function send(type, payload, text) {
+      setBusy(true);
+      showStatus(text, true);
+      vscode.postMessage({ type, payload });
     }
 
     ui.toggleNormalized.addEventListener("click", () => {
-      state.enableNormalizedDetection = !state.enableNormalizedDetection;
-      render();
+      state = { ...state, enableNormalizedDetection: !state.enableNormalizedDetection };
+      renderValues();
+      markDirty();
     });
-    ui.minLines.addEventListener("input", clampRanges);
-    ui.maxLines.addEventListener("input", clampRanges);
+    ui.minLines.addEventListener("input", () => {
+      const minLines = Number(ui.minLines.value);
+      state = { ...state, minLines, maxLines: Math.max(minLines, state.maxLines) };
+      renderValues();
+      markDirty();
+    });
+    ui.maxLines.addEventListener("input", () => {
+      const maxLines = Number(ui.maxLines.value);
+      state = { ...state, maxLines, minLines: Math.min(maxLines, state.minLines) };
+      renderValues();
+      markDirty();
+    });
+    ui.excludeLines.addEventListener("input", () => {
+      state = { ...state, excludeGlob: toExcludeGlob(ui.excludeLines.value.split(/\\r?\\n/)) };
+      markDirty();
+    });
 
-    ui.saveBtn.addEventListener("click", () => {
-      vscode.postMessage({ type: "save", payload: collect() });
-    });
-    ui.resetBtn.addEventListener("click", () => {
-      state = { ...defaults };
-      render();
-      vscode.postMessage({ type: "save", payload: { ...defaults } });
-    });
-    ui.scanBtn.addEventListener("click", () => {
-      vscode.postMessage({ type: "scan", payload: collect() });
-    });
+    ui.saveBtn.addEventListener("click", () => send("save", state, "Saving"));
+    ui.scanBtn.addEventListener("click", () => send("scan", state, "Scanning"));
+    ui.resetBtn.addEventListener("click", () => send("save", defaults, "Resetting"));
 
     window.addEventListener("message", (event) => {
       const message = event.data;
       if (!message || typeof message.type !== "string") return;
-      if (message.type === "saved") {
-        state = message.payload || state;
+      if (message.type === "settings" && !isDirty) {
+        state = message.payload;
         render();
-        flash("Saved");
+      }
+      if (message.type === "saved") {
+        accept(message.payload);
+        setBusy(false);
+        showStatus("Saved");
       }
       if (message.type === "scan-done") {
-        flash("Scan complete");
+        accept(message.payload);
+        setBusy(false);
+        showStatus("Scan complete");
       }
       if (message.type === "error") {
-        flash(String(message.payload || "Failed"));
+        setBusy(false);
+        showStatus(String(message.payload || "Something went wrong"), true);
       }
     });
 
     render();
+    if (isDirty) showStatus("Not saved", true);
+    vscode.postMessage({ type: "ready" });
   </script>
 </body>
 </html>`;
 }
 
+function toErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export function registerSettingsUiCommand(
-  context: vscode.ExtensionContext,
   getSettings: () => DryConfig,
   onSave: (settings: DryConfig) => Promise<void>,
   onScan: (settings: DryConfig) => Promise<void>,
 ): vscode.Disposable {
   let panel: vscode.WebviewPanel | undefined;
 
-  return vscode.commands.registerCommand("dry.openSettingsUI", async () => {
-    if (panel) {
-      panel.reveal(vscode.ViewColumn.One);
-      panel.webview.html = renderSettingsWebview(panel.webview, getSettings());
+  const pushSettings = (): void => {
+    void panel?.webview.postMessage({ type: "settings", payload: getSettings() });
+  };
+
+  const handleMessage = async (message: { type?: unknown; payload?: unknown } | undefined): Promise<void> => {
+    if (message?.type === "ready") {
+      pushSettings();
       return;
     }
 
-    panel = vscode.window.createWebviewPanel(
-      "drySettings",
-      "DRY Settings UI",
-      vscode.ViewColumn.One,
-      { enableScripts: true, retainContextWhenHidden: true },
-    );
+    if (message?.type !== "save" && message?.type !== "scan") {
+      return;
+    }
 
-    panel.webview.html = renderSettingsWebview(panel.webview, getSettings());
+    try {
+      const settings = normalizeDryConfig((message.payload ?? {}) as Partial<DryConfig>);
+      const isScan = message.type === "scan";
+      await (isScan ? onScan(settings) : onSave(settings));
+      void panel?.webview.postMessage({ type: isScan ? "scan-done" : "saved", payload: settings });
+    } catch (error) {
+      void panel?.webview.postMessage({ type: "error", payload: toErrorMessage(error) });
+    }
+  };
+
+  const command = vscode.commands.registerCommand("dry.openSettingsUI", async () => {
+    if (panel) {
+      panel.reveal(vscode.ViewColumn.One);
+      return;
+    }
+
+    panel = vscode.window.createWebviewPanel("drySettings", "DRY settings", vscode.ViewColumn.One, {
+      enableScripts: true,
+      localResourceRoots: [],
+    });
+    panel.webview.onDidReceiveMessage(handleMessage);
     panel.onDidDispose(() => {
       panel = undefined;
     });
-
-    panel.webview.onDidReceiveMessage(async (message) => {
-      if (!message || typeof message.type !== "string") {
-        return;
-      }
-
-      if (message.type === "save") {
-        try {
-          const settings = normalizeDryConfig((message.payload ?? {}) as Partial<DryConfig>);
-          await onSave(settings);
-          panel?.webview.postMessage({ type: "saved", payload: settings });
-        } catch (error) {
-          panel?.webview.postMessage({
-            type: "error",
-            payload: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-
-      if (message.type === "scan") {
-        try {
-          const settings = normalizeDryConfig((message.payload ?? {}) as Partial<DryConfig>);
-          await onScan(settings);
-          panel?.webview.postMessage({ type: "scan-done" });
-        } catch (error) {
-          panel?.webview.postMessage({
-            type: "error",
-            payload: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-    });
+    panel.webview.html = renderSettingsWebview(getSettings());
   });
+
+  const configListener = vscode.workspace.onDidChangeConfiguration((event) => {
+    if (event.affectsConfiguration("dry")) {
+      pushSettings();
+    }
+  });
+
+  return {
+    dispose: () => {
+      command.dispose();
+      configListener.dispose();
+      panel?.dispose();
+    },
+  };
 }
