@@ -27,7 +27,7 @@ If copy-paste creeps in, DRY shows where it is and helps you clean it up fast.
 
 ## Features
 
-- Duplicate block detection across `.js`, `.jsx`, `.ts`, `.tsx`
+- Duplicate block detection across `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`, `.mts`, `.cts`
 - Exact duplicate matching
 - Normalized structure matching (ignores comments, literals, and identifier names)
 - Import blocks, license headers, and `.d.ts` files are ignored
@@ -36,9 +36,11 @@ If copy-paste creeps in, DRY shows where it is and helps you clean it up fast.
 - Quick Fix actions:
   - `DRY: Extract duplicate to function` for same-file exact duplicates
   - `DRY: Move duplicate to shared util` for cross-file exact duplicates
+  - `DRY: Compare with another copy` for exact and renamed copies
+  - `DRY: Ignore this block` and `DRY: Ignore this file`
 - Sidebar `DRY Report` with:
   - Project DRY score
-  - Top duplicate clusters
+  - Every duplicate with its copies and actions
   - Duplication hotspots by file
 
 ---
@@ -50,6 +52,9 @@ Open Command Palette and run:
 - `DRY: Scan Workspace for Duplicates`
 - `DRY: Extract Duplicate to Function`
 - `DRY: Move Duplicate to Shared Util`
+- `DRY: Compare Duplicates`
+- `DRY: Ignore Duplicate Block`
+- `DRY: Ignore File`
 - `DRY: Open Settings UI`
 - `DRY: Quick Options`
 - `DRY: Reset Settings`
@@ -64,6 +69,19 @@ DRY settings are available in VS Code Settings:
 - `dry.maxLines` - Maximum number of code lines in one reported block (3 to 60). Longer duplicates are split
 - `dry.enableNormalizedDetection` - Enable near-duplicate structural matching
 - `dry.excludeGlob` - Files/folders excluded from scan
+- `dry.scanTrigger` - When to scan: `onEdit`, `onSave`, or `manual`
+
+### Ignore code on purpose
+
+Some repetition is fine. Tell DRY to skip it:
+
+```js
+// dry-ignore-start
+repeatedOnPurpose();
+// dry-ignore-end
+```
+
+Put `// dry-ignore-file` in the first 20 lines to skip a whole file.
 
 ---
 
@@ -85,6 +103,7 @@ Press `F5` in VS Code to run the extension in Extension Development Host.
 ## Notes
 
 - The DRY score is the share of scanned lines that are not duplicated.
+- DRY asks for a function name before it changes anything.
 - Quick fixes work only on exact duplicates made of complete statements. Outer variables become parameters, typed `any` in TypeScript files.
 - DRY refuses a quick fix, and says why, when the result could behave differently: `await`, `this`, partial returns, changed outer variables, or names used after the block.
 - `Move Duplicate to Shared Util` writes to `src/utils/dry.ts`, or `dry.js` in JavaScript-only code.

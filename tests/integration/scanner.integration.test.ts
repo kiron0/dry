@@ -296,4 +296,47 @@ console.log(invoiceTotal + extraCharge);
     fileMap.delete("/workspace/b.ts");
     expect((await scanner.scanWorkspace()).clusters).toHaveLength(0);
   });
+
+  it("returns the same report when nothing changed", async () => {
+    fileMap.set("/workspace/a.ts", statements(4, "shared"));
+    fileMap.set("/workspace/b.ts", statements(4, "shared"));
+    const { scanner, report } = await scan();
+
+    expect(await scanner.scanWorkspace()).toBe(report);
+
+    fileMap.set("/workspace/b.ts", `${statements(4, "shared")}\nextra();`);
+    expect(await scanner.scanWorkspace()).not.toBe(report);
+  });
+
+  it("does not report a file as a duplicate of itself", async () => {
+    fileMap.set("/workspace/a.ts", statements(6, "shared"));
+    const vscode = await import("vscode");
+    vi.mocked(vscode.workspace.findFiles).mockResolvedValueOnce([
+      uri("/workspace/a.ts"),
+      uri("/workspace/a.ts"),
+    ] as never);
+
+    const { report } = await scan({ enableNormalizedDetection: false });
+    expect(report.clusters).toHaveLength(0);
+  });
+
+  it("skips ignored blocks and files", async () => {
+    const block = statements(5, "shared");
+    fileMap.set("/workspace/a.ts", block);
+    fileMap.set("/workspace/b.ts", `// dry-ignore-start\n${block}\n// dry-ignore-end\nafter();`);
+    fileMap.set("/workspace/c.ts", `// dry-ignore-file\n${block}`);
+    expect((await scan()).report.clusters).toHaveLength(0);
+
+    fileMap.set("/workspace/d.ts", `// dry-ignore-start\nskip();\n// dry-ignore-end\n${block}`);
+    expect((await scan({ enableNormalizedDetection: false })).report.clusters).toHaveLength(1);
+  });
+
+  it("reports a copied function once when only its name differs", async () => {
+    const body = statements(4, "shared");
+    fileMap.set("/workspace/a.ts", `export function first(mail) {\n${body}\n}`);
+    fileMap.set("/workspace/b.ts", `export function second(mail) {\n${body}\n}`);
+
+    const { report } = await scan();
+    expect(report.clusters.map((cluster) => cluster.kind)).toEqual(["exact"]);
+  });
 });

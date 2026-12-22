@@ -92,7 +92,7 @@ describe("settings webview", () => {
       minLines: 3,
       maxLines: 3,
       enableNormalizedDetection: false,
-      excludeGlob: "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**}",
+      excludeGlob: "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**,**/coverage/**,**/*.min.js}",
     });
     expect(postMessage).toHaveBeenCalledWith({
       type: "saved",
@@ -100,7 +100,7 @@ describe("settings webview", () => {
         minLines: 3,
         maxLines: 3,
         enableNormalizedDetection: false,
-        excludeGlob: "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**}",
+        excludeGlob: "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**,**/coverage/**,**/*.min.js}",
       },
     });
 

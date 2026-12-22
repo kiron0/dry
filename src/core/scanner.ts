@@ -240,7 +240,7 @@ function buildClusters(
   return clusters;
 }
 
-function clusterContains(outer: DraftCluster, inner: DraftCluster): boolean {
+function clusterContains(outer: DraftCluster, inner: DraftCluster, minLines: number): boolean {
   if (inner.kind === "exact" && outer.kind === "normalized") {
     return false;
   }
@@ -249,18 +249,29 @@ function clusterContains(outer: DraftCluster, inner: DraftCluster): boolean {
     return false;
   }
 
+  const repeatsExactMatch =
+    inner.kind === "normalized" &&
+    outer.kind === "exact" &&
+    inner.lineSpan - outer.lineSpan < minLines;
+
   return inner.occurrences.every((innerOccurrence) =>
-    outer.occurrences.some(
-      (outerOccurrence) =>
-        outerOccurrence.file === innerOccurrence.file &&
-        innerOccurrence.startLine >= outerOccurrence.startLine &&
-        innerOccurrence.endLine <= outerOccurrence.endLine,
-    ),
+    outer.occurrences.some((outerOccurrence) => {
+      if (outerOccurrence.file !== innerOccurrence.file) {
+        return false;
+      }
+
+      return repeatsExactMatch
+        ? innerOccurrence.startLine <= outerOccurrence.endLine &&
+            outerOccurrence.startLine <= innerOccurrence.endLine
+        : innerOccurrence.startLine >= outerOccurrence.startLine &&
+            innerOccurrence.endLine <= outerOccurrence.endLine;
+    }),
   );
 }
 
 async function dropNestedClusters(
   clusters: Iterable<DraftCluster>,
+  minLines: number,
   yieldIfNeeded: () => Promise<void>,
 ): Promise<DraftCluster[]> {
   const ordered = [...clusters].sort((a, b) => {
@@ -278,7 +289,7 @@ async function dropNestedClusters(
     await yieldIfNeeded();
 
     const neighbours = keptByFile.get(cluster.occurrences[0]!.file) ?? [];
-    if (neighbours.some((existing) => clusterContains(existing, cluster))) {
+    if (neighbours.some((existing) => clusterContains(existing, cluster, minLines))) {
       continue;
     }
 
@@ -404,7 +415,7 @@ export class DuplicateScanner {
       await this.detect("normalized", files, config, drafts, yieldIfNeeded);
     }
 
-    const clusters = (await dropNestedClusters(drafts.values(), yieldIfNeeded)).sort(
+    const clusters = (await dropNestedClusters(drafts.values(), config.minLines, yieldIfNeeded)).sort(
       (a, b) => b.scoreImpact - a.scoreImpact,
     );
     const fileStats = computeFileStats(clusters, files);

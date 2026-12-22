@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const getValue = vi.fn();
-const updateValue = vi.fn(async () => undefined);
+const updateValue = vi.fn(async (..._args: unknown[]) => undefined);
 const getConfiguration = vi.fn(() => ({
   get: getValue,
   update: updateValue,
@@ -95,8 +95,16 @@ describe("core/config", () => {
     expect(updateValue).toHaveBeenNthCalledWith(
       4,
       "excludeGlob",
-      "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**}",
+      "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**,**/coverage/**,**/*.min.js}",
       "workspace",
     );
+  });
+
+  it("writes only the settings that changed", async () => {
+    getValue.mockImplementation((key: string) => (key === "maxLines" ? 12 : key === "minLines" ? 4 : undefined));
+    const { defaultDryConfig, updateDryConfig } = await import("../../src/core/config");
+    await updateDryConfig(defaultDryConfig, "workspace" as never);
+
+    expect(updateValue.mock.calls.map(([key]) => key)).toEqual(["enableNormalizedDetection", "excludeGlob"]);
   });
 });

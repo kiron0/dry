@@ -22,3 +22,5 @@ node_modules/typescript/lib/typingsInstaller.js
 node_modules/typescript/lib/watchGuard.js
 node_modules/typescript/README.md
 node_modules/typescript/SECURITY.md
+.github/**
+vitest.config.ts

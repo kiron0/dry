@@ -40,9 +40,11 @@ vi.mock("vscode", () => ({
       selection: undefined,
       revealRange: vi.fn(),
     })),
+    createOutputChannel: vi.fn(() => ({ ...noopDisposable(), info: vi.fn(), error: vi.fn(), show: vi.fn() })),
     activeTextEditor: undefined,
   },
   workspace: {
+    registerTextDocumentContentProvider: vi.fn(() => noopDisposable()),
     openTextDocument: vi.fn(async () => ({ uri: { toString: () => "/tmp/file.ts" } })),
     asRelativePath: vi.fn((uri: { toString: () => string }) => uri.toString()),
     onDidChangeTextDocument: vi.fn(() => noopDisposable()),
@@ -60,6 +62,7 @@ vi.mock("vscode", () => ({
       onDidDelete: vi.fn(() => noopDisposable()),
     })),
   },
+  Uri: class Uri {},
   commands: {
     registerCommand,
   },
@@ -86,7 +89,10 @@ vi.mock("vscode", () => ({
   },
 }));
 
+const getScanTrigger = vi.fn(() => "onEdit");
+
 vi.mock("../../src/core/config", () => ({
+  getScanTrigger,
   getDryConfig: () => ({
     minLines: 4,
     maxLines: 12,
@@ -200,5 +206,22 @@ describe("extension smoke", () => {
     expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
       "DRY: place the cursor inside an exact duplicate first.",
     );
+  });
+
+  it("does not scan on startup when scanning is manual", async () => {
+    getScanTrigger.mockReturnValue("manual");
+    const { activate } = await import("../../src/extension");
+    activate({ subscriptions: [] as Disposable[] } as never);
+    expect(scanWorkspace).not.toHaveBeenCalled();
+    getScanTrigger.mockReturnValue("onEdit");
+  });
+
+  it("registers every contributed command", async () => {
+    const { default: manifest } = await import("../../package.json");
+    const { activate } = await import("../../src/extension");
+    activate({ subscriptions: [] as Disposable[] } as never);
+    for (const { command } of manifest.contributes.commands) {
+      expect(commandHandlers.has(command) || command === "dry.openSettingsUI").toBe(true);
+    }
   });
 });

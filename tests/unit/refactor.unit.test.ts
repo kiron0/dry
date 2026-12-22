@@ -11,6 +11,7 @@ const files = new Map<string, string>();
 const showInformationMessage = vi.fn();
 const showWarningMessage = vi.fn();
 const showErrorMessage = vi.fn();
+const showInputBox = vi.fn(async (options: { value: string }): Promise<string | undefined> => options.value);
 
 const uri = (path: string): Uri => ({ path, toString: () => path });
 
@@ -75,7 +76,7 @@ vi.mock("vscode", () => ({
     joinPath: (base: Uri, ...parts: string[]) => uri([base.path, ...parts].join("/")),
   },
   WorkspaceEdit,
-  window: { showInformationMessage, showWarningMessage, showErrorMessage },
+  window: { showInputBox, showInformationMessage, showWarningMessage, showErrorMessage },
   workspace: {
     asRelativePath: (target: Uri) => target.path.replace("/workspace/", ""),
     getWorkspaceFolder: () => ({ uri: uri("/workspace") }),
@@ -159,6 +160,7 @@ describe("DryRefactorService", () => {
     showInformationMessage.mockClear();
     showWarningMessage.mockClear();
     showErrorMessage.mockClear();
+    showInputBox.mockClear();
   });
 
   it("passes outer variables as parameters", async () => {
@@ -292,5 +294,53 @@ describe("DryRefactorService", () => {
 
     await move(totals, paths);
     expect(showWarningMessage).toHaveBeenCalledWith(expect.stringContaining("not an ES module"));
+  });
+
+  it("uses the name the user types and rejects bad ones", async () => {
+    showInputBox.mockResolvedValueOnce("printTotal");
+    const result = await extract(totals, inFunctions(totals));
+    expect(result).toContain("function printTotal(items: any)");
+
+    const { validateInput } = showInputBox.mock.calls[0]![0] as unknown as {
+      validateInput: (value: string) => string | undefined;
+    };
+    expect(validateInput("2fast")).toBeDefined();
+    expect(validateInput("return")).toBeDefined();
+    expect(validateInput("first")).toBeDefined();
+    expect(validateInput("fine")).toBeUndefined();
+  });
+
+  it("changes nothing when the name prompt is cancelled", async () => {
+    showInputBox.mockResolvedValueOnce(undefined);
+    const source = inFunctions(totals);
+    expect(await extract(totals, source)).toBe(source);
+    expect(showInformationMessage).not.toHaveBeenCalled();
+  });
+
+  it("reuses a shared function that already has the same code", async () => {
+    const util = "/workspace/utils/dry.js";
+    const paths = ["/workspace/a.js", "/workspace/b.js"];
+    const body = totals.split("\n").map((line) => `  ${line}`).join("\n");
+    files.set(util, `export function printTotal(items) {\n${body}\n}\n`);
+    for (const path of paths) {
+      files.set(path, `export function run(items) {\n${totals}\n}\n`);
+    }
+
+    const before = files.get(util);
+    await move(totals, [...paths, util]);
+
+    expect(showInputBox).not.toHaveBeenCalled();
+    expect(files.get(util)).toBe(before);
+    expect(files.get(paths[0]!)).toContain("printTotal(items);");
+  });
+
+  it("refuses to share code between files with explicit module extensions", async () => {
+    const paths = ["/workspace/a.mjs", "/workspace/b.mjs"];
+    for (const path of paths) {
+      files.set(path, `export function run(items) {\n${totals}\n}\n`);
+    }
+
+    await move(totals, paths);
+    expect(showWarningMessage).toHaveBeenCalledWith(expect.stringContaining("own module type"));
   });
 });
