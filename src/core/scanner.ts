@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import * as vscode from "vscode";
 
+import { isDeclarationPath, scannableGlob } from "./files";
 import { parseFile, type LineInterner, type LineSequence, type ParsedFile } from "./file-lines";
 import { minMeaningfulLength } from "./normalize";
 import type {
@@ -353,6 +354,8 @@ export class DuplicateScanner {
   private readonly cache = new Map<string, CachedFile>();
   private interner: LineInterner = new Map();
   private internerBaseline = 0;
+  private hasChanges = true;
+  private lastConfigKey = "";
 
   constructor(private readonly getConfig: () => DryConfig) {}
 
@@ -386,6 +389,14 @@ export class DuplicateScanner {
     const config = this.getConfig();
     const yieldIfNeeded = createYielder();
     const files = await this.loadFiles(config, yieldIfNeeded);
+    const configKey = JSON.stringify(config);
+
+    if (!this.hasChanges && configKey === this.lastConfigKey) {
+      return this.report;
+    }
+
+    this.hasChanges = false;
+    this.lastConfigKey = "";
     const drafts = new Map<string, DraftCluster>();
 
     await this.detect("exact", files, config, drafts, yieldIfNeeded);
@@ -410,6 +421,7 @@ export class DuplicateScanner {
       })),
       fileStats,
     };
+    this.lastConfigKey = configKey;
 
     return this.report;
   }
@@ -458,9 +470,12 @@ export class DuplicateScanner {
     config: DryConfig,
     yieldIfNeeded: () => Promise<void>,
   ): Promise<ScannedFile[]> {
-    const uris = (await vscode.workspace.findFiles("**/*.{js,jsx,ts,tsx}", config.excludeGlob)).filter(
-      (uri) => !uri.path.endsWith(".d.ts"),
-    );
+    const found = await vscode.workspace.findFiles(scannableGlob, config.excludeGlob);
+    const uris = [
+      ...new Map(
+        found.filter((uri) => !isDeclarationPath(uri.path)).map((uri) => [uri.toString(), uri]),
+      ).values(),
+    ];
     const openDocuments = new Map(
       (vscode.workspace.textDocuments ?? []).map((document) => [document.uri.toString(), document]),
     );
@@ -490,7 +505,7 @@ export class DuplicateScanner {
 
     for (const key of this.cache.keys()) {
       if (!liveKeys.has(key)) {
-        this.cache.delete(key);
+        this.forget(key);
       }
     }
 
@@ -529,7 +544,7 @@ export class DuplicateScanner {
       const data = await vscode.workspace.fs.readFile(uri);
       return this.store(key, token, new TextDecoder().decode(data));
     } catch {
-      this.cache.delete(key);
+      this.forget(key);
       return undefined;
     }
   }
@@ -540,7 +555,14 @@ export class DuplicateScanner {
         ? undefined
         : parseFile(text, this.interner, maxScanLines);
     this.cache.set(key, { token, parsed });
+    this.hasChanges = true;
     return parsed;
+  }
+
+  private forget(key: string): void {
+    if (this.cache.delete(key)) {
+      this.hasChanges = true;
+    }
   }
 
   private resetInternerIfBloated(): void {

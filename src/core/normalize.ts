@@ -2,7 +2,7 @@ const literalPattern = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)/
 const numberPattern = /\b\d+(?:\.\d+)?\b/g;
 const identifierPattern = /\b[$A-Za-z_][$\w]*\b/g;
 
-const reserved = new Set([
+export const reservedWords = new Set([
   "as",
   "async",
   "await",
@@ -192,7 +192,7 @@ export function stripComments(value: string): string {
 
 export function normalizeStructureLine(line: string): string {
   return line
-    .replace(identifierPattern, (token) => (reserved.has(token) ? token : "__id__"))
+    .replace(identifierPattern, (token) => (reservedWords.has(token) ? token : "__id__"))
     .replace(literalPattern, "__str__")
     .replace(numberPattern, "0")
     .replace(/\s+/g, " ")

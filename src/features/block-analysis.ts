@@ -26,7 +26,7 @@ class Refusal extends Error {}
 
 function scriptKindFor(typescript: TypeScript, fileName: string): ts.ScriptKind {
   if (/\.tsx$/i.test(fileName)) return typescript.ScriptKind.TSX;
-  if (/\.ts$/i.test(fileName)) return typescript.ScriptKind.TS;
+  if (/\.[cm]?ts$/i.test(fileName)) return typescript.ScriptKind.TS;
   return typescript.ScriptKind.JSX;
 }
 
@@ -258,7 +258,7 @@ export function createSourceAnalyzer(
   filePath: string,
   text: string,
 ): SourceAnalyzer {
-  const extension = /\.(?:tsx?|jsx?)$/i.exec(filePath)?.[0].toLowerCase() ?? ".ts";
+  const extension = /\.(?:tsx?|jsx?|[cm]ts|[cm]js)$/i.exec(filePath)?.[0].toLowerCase() ?? ".ts";
   const { sourceFile, checker, hasSyntaxErrors } = createChecker(typescript, `/source${extension}`, text);
 
   const symbolOf = (node: ts.Identifier): ts.Symbol | undefined => {
@@ -517,4 +517,39 @@ export function createSourceAnalyzer(
       }
     },
   };
+}
+
+export function canInsertLineComments(
+  typescript: TypeScript,
+  filePath: string,
+  text: string,
+  offsets: number[],
+): boolean {
+  const sourceFile = typescript.createSourceFile(
+    filePath,
+    text,
+    typescript.ScriptTarget.Latest,
+    true,
+    scriptKindFor(typescript, filePath),
+  );
+
+  const isUnsafe = (node: ts.Node, offset: number): boolean => {
+    const start = node.getStart(sourceFile);
+    if (offset <= start || offset >= node.end) {
+      return false;
+    }
+
+    if (
+      typescript.isJsxElement(node) ||
+      typescript.isJsxFragment(node) ||
+      typescript.isTemplateExpression(node) ||
+      typescript.isNoSubstitutionTemplateLiteral(node)
+    ) {
+      return true;
+    }
+
+    return node.getChildren(sourceFile).some((child) => isUnsafe(child, offset));
+  };
+
+  return offsets.every((offset) => !isUnsafe(sourceFile, offset));
 }

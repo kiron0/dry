@@ -18,6 +18,8 @@ export type ParsedFile = {
 const barrierId = -1;
 const importStart = /^import\b(?!\s*[.(])/;
 const reExport = /^export\s+(?:type\s+)?(?:\*|\{[^}]*\}).*\bfrom\b/;
+const ignoreMarker = /(?:\/\/|\/\*)\s*dry-ignore-(file|start|end)\b/;
+const ignoreFileSearchLines = 20;
 const importEnd = /["'][^"']*["']|;\s*$/;
 
 function intern(interner: LineInterner, value: string): number {
@@ -52,14 +54,30 @@ export function parseFile(
     return undefined;
   }
 
+  const isIgnored = source
+    .slice(0, ignoreFileSearchLines)
+    .some((line) => ignoreMarker.exec(line)?.[1] === "file");
+  if (isIgnored) {
+    return { source, exact: createSequence(), normalized: createSequence() };
+  }
+
   const code = stripComments(text).split(/\r?\n/);
   const exact = createSequence();
   const normalized = createSequence();
   let insideImport = false;
+  let insideIgnored = false;
 
   for (let line = 0; line < source.length; line += 1) {
     const exactValue = source[line]!.trim();
     const codeValue = (code[line] ?? "").trim();
+
+    const marker = ignoreMarker.exec(source[line]!)?.[1];
+    if (marker || insideIgnored) {
+      insideIgnored = marker ? marker === "start" : insideIgnored;
+      append(exact, barrierId, line, 0, "");
+      append(normalized, barrierId, line, 0, "");
+      continue;
+    }
 
     if (insideImport || importStart.test(codeValue) || reExport.test(codeValue)) {
       insideImport = !importEnd.test(codeValue);

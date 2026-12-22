@@ -2,7 +2,8 @@ import * as path from "node:path";
 
 import * as vscode from "vscode";
 
-import { dedentBlock, indentBlock, simpleHash } from "../core/normalize";
+import { hasExplicitModuleExtension, isTypeScriptPath } from "../core/files";
+import { dedentBlock, indentBlock, reservedWords, simpleHash } from "../core/normalize";
 import type { DuplicateCluster, DuplicateOccurrence } from "../core/types";
 import { createSourceAnalyzer, type BlockPlan, type SourceAnalyzer } from "./block-analysis";
 
@@ -20,7 +21,8 @@ type RefactorTarget = {
 
 class RefactorRefusal extends Error {}
 
-const typeScriptFile = /\.tsx?$/i;
+const identifierPattern = /^[A-Za-z_$][\w$]*$/;
+const exportedFunctionPattern = /export function ([\w$]+)\(/g;
 
 function compareByReverseRange(a: DuplicateOccurrence, b: DuplicateOccurrence): number {
   return b.startLine - a.startLine || b.endLine - a.endLine;
@@ -242,6 +244,13 @@ function assertMovable({ files, plan }: RefactorTarget): void {
     );
   }
 
+  const explicit = files.find((file) => hasExplicitModuleExtension(file.document.uri.path));
+  if (explicit) {
+    throw new RefactorRefusal(
+      `${vscode.workspace.asRelativePath(explicit.document.uri, false)} has its own module type`,
+    );
+  }
+
   if (plan.usesJsx) {
     throw new RefactorRefusal("it contains JSX");
   }
@@ -258,9 +267,47 @@ function assertMovable({ files, plan }: RefactorTarget): void {
   }
 }
 
-async function runRefactor(action: () => Promise<string>): Promise<void> {
+async function askFunctionName(suggestion: string, texts: string[]): Promise<string | undefined> {
+  return vscode.window.showInputBox({
+    title: "Name the shared function",
+    prompt: "Say what the repeated code does",
+    value: suggestion,
+    validateInput: (value) => {
+      if (!identifierPattern.test(value) || reservedWords.has(value)) {
+        return "Use a valid function name";
+      }
+
+      const isTaken = texts.some((text) =>
+        new RegExp(`(?<![\\w$])${value.replace(/\$/g, "\\$")}(?![\\w$])`).test(text),
+      );
+      return isTaken ? `${value} is already used in one of these files` : undefined;
+    },
+  });
+}
+
+function findExistingFunction(
+  utilText: string,
+  target: RefactorTarget,
+  isTypeScript: boolean,
+): string | undefined {
+  const text = utilText.replace(/\r\n/g, "\n");
+
+  for (const match of text.matchAll(exportedFunctionPattern)) {
+    const name = match[1]!;
+    if (text.includes(`export ${renderFunction(name, target, isTypeScript)}`)) {
+      return name;
+    }
+  }
+
+  return undefined;
+}
+
+async function runRefactor(action: () => Promise<string | undefined>): Promise<void> {
   try {
-    vscode.window.showInformationMessage(await action());
+    const message = await action();
+    if (message) {
+      vscode.window.showInformationMessage(message);
+    }
   } catch (error) {
     if (error instanceof RefactorRefusal) {
       vscode.window.showWarningMessage(`DRY: Cannot refactor this block: ${error.message}.`);
@@ -293,7 +340,11 @@ export class DryRefactorService {
       const target = await prepareTarget(occurrences);
       const file = target.files[0]!;
       const text = file.document.getText();
-      const name = pickFunctionName(text, "extractedDryBlock");
+      const name = await askFunctionName(pickFunctionName(text, "extractedDryBlock"), [text]);
+      if (!name) {
+        return undefined;
+      }
+
       const edit = new vscode.WorkspaceEdit();
 
       replaceOccurrences(edit, file, renderCall(name, target.plan));
@@ -302,7 +353,7 @@ export class DryRefactorService {
       edit.insert(
         anchorUri,
         file.document.positionAt(text.length),
-        `${separator}${renderFunction(name, target, typeScriptFile.test(anchorUri.path))}`,
+        `${separator}${renderFunction(name, target, isTypeScriptPath(anchorUri.path))}`,
       );
 
       if (!(await vscode.workspace.applyEdit(edit))) {
@@ -319,7 +370,7 @@ export class DryRefactorService {
 
       const folder = getSharedFolder(cluster);
       const isTypeScript = cluster.occurrences.some((occurrence) =>
-        typeScriptFile.test(occurrence.uri.path),
+        isTypeScriptPath(occurrence.uri.path),
       );
       const utilUri = await resolveUtilUri(folder, isTypeScript ? ".ts" : ".js");
       const utilKey = utilUri.toString();
@@ -327,24 +378,35 @@ export class DryRefactorService {
         ? await vscode.workspace.openTextDocument(utilUri)
         : undefined;
       const utilText = utilDocument?.getText() ?? "";
-      const name = `dryBlock${simpleHash(cluster.id)}`;
-      const isDeclared = utilText.includes(`export function ${name}(`);
-      const occurrences = isDeclared
-        ? cluster.occurrences.filter((occurrence) => occurrence.uri.toString() !== utilKey)
-        : cluster.occurrences;
+      const outside = cluster.occurrences.filter(
+        (occurrence) => occurrence.uri.toString() !== utilKey,
+      );
 
-      if (occurrences.length === 0) {
-        throw new RefactorRefusal(`${name}() already replaces these duplicates`);
+      if (outside.length === 0) {
+        throw new RefactorRefusal("all copies are already in the shared file");
       }
 
-      const target = await prepareTarget(occurrences);
+      let target = await prepareTarget(outside);
       assertMovable(target);
+      const existing = findExistingFunction(utilText, target, isTypeScript);
 
-      const declaration = `export ${renderFunction(name, target, isTypeScript)}`;
-      if (isDeclared && !utilText.replace(/\r\n/g, "\n").includes(declaration)) {
-        throw new RefactorRefusal(`${name}() already exists with different code`);
+      if (!existing && outside.length < cluster.occurrences.length) {
+        target = await prepareTarget(cluster.occurrences);
+        assertMovable(target);
       }
 
+      const name =
+        existing ??
+        (await askFunctionName(`dryBlock${simpleHash(cluster.id)}`, [
+          utilText,
+          ...target.files.map((file) => file.document.getText()),
+        ]));
+      if (!name) {
+        return undefined;
+      }
+
+      const count = target.files.reduce((sum, file) => sum + file.occurrences.length, 0);
+      const declaration = `export ${renderFunction(name, target, isTypeScript)}`;
       const edit = new vscode.WorkspaceEdit();
 
       if (!utilDocument) {
@@ -370,7 +432,7 @@ export class DryRefactorService {
         replaceOccurrences(edit, file, renderCall(name, target.plan));
       }
 
-      if (utilDocument && !isDeclared) {
+      if (utilDocument && !existing) {
         edit.insert(utilUri, utilDocument.positionAt(utilText.length), `\n${declaration}`);
       }
 
@@ -378,7 +440,7 @@ export class DryRefactorService {
         throw new Error("Unable to apply move-to-shared-util edit.");
       }
 
-      return `DRY: Moved ${occurrences.length} duplicate blocks to ${name}().`;
+      return `DRY: Moved ${count} duplicate blocks to ${name}().`;
     });
   }
 }

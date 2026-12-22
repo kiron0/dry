@@ -3,7 +3,7 @@
   "displayName": "DRY",
   "description": "Don't Repeat Yourself: find duplicate JavaScript and TypeScript, then refactor it before it becomes debt.",
   "icon": "media/dry.png",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "publisher": "thk",
   "author": "Toufiq Hasan Kiron",
   "repository": {
@@ -29,7 +29,8 @@
       {
         "command": "dry.scanWorkspace",
         "title": "Scan Workspace for Duplicates",
-        "category": "DRY"
+        "category": "DRY",
+        "icon": "$(refresh)"
       },
       {
         "command": "dry.openOccurrence",
@@ -47,9 +48,26 @@
         "category": "DRY"
       },
       {
+        "command": "dry.compareDuplicates",
+        "title": "Compare Duplicates",
+        "category": "DRY",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "dry.ignoreBlock",
+        "title": "Ignore Duplicate Block",
+        "category": "DRY"
+      },
+      {
+        "command": "dry.ignoreFile",
+        "title": "Ignore File",
+        "category": "DRY"
+      },
+      {
         "command": "dry.openSettingsUI",
         "title": "Open Settings UI",
-        "category": "DRY"
+        "category": "DRY",
+        "icon": "$(gear)"
       },
       {
         "command": "dry.quickOptions",
@@ -104,8 +122,23 @@
         },
         "dry.excludeGlob": {
           "type": "string",
-          "default": "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**}",
+          "default": "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**,**/coverage/**,**/*.min.js}",
           "description": "Glob pattern to exclude files from DRY scanning."
+        },
+        "dry.scanTrigger": {
+          "type": "string",
+          "enum": [
+            "onEdit",
+            "onSave",
+            "manual"
+          ],
+          "default": "onEdit",
+          "enumDescriptions": [
+            "Scan on startup, while you edit, and when files change.",
+            "Scan on startup and when files are saved or change on disk.",
+            "Scan only when you run the scan command."
+          ],
+          "description": "When DRY scans the workspace."
         }
       }
     },
@@ -115,8 +148,58 @@
           "command": "dry.openOccurrence",
           "when": "false"
         }
+      ],
+      "view/title": [
+        {
+          "command": "dry.scanWorkspace",
+          "when": "view == dry.reportView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "dry.openSettingsUI",
+          "when": "view == dry.reportView",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "dry.compareDuplicates",
+          "when": "view == dry.reportView && viewItem =~ /^cluster-/",
+          "group": "inline"
+        },
+        {
+          "command": "dry.compareDuplicates",
+          "when": "view == dry.reportView && viewItem =~ /^(cluster-|occurrence)/",
+          "group": "1_view"
+        },
+        {
+          "command": "dry.extractToFunction",
+          "when": "view == dry.reportView && viewItem == cluster-exact",
+          "group": "2_refactor@1"
+        },
+        {
+          "command": "dry.moveToSharedUtil",
+          "when": "view == dry.reportView && viewItem == cluster-exact",
+          "group": "2_refactor@2"
+        },
+        {
+          "command": "dry.ignoreBlock",
+          "when": "view == dry.reportView && viewItem == occurrence",
+          "group": "3_ignore@1"
+        },
+        {
+          "command": "dry.ignoreFile",
+          "when": "view == dry.reportView && viewItem =~ /^(occurrence|file)$/",
+          "group": "3_ignore@2"
+        }
       ]
-    }
+    },
+    "viewsWelcome": [
+      {
+        "view": "dry.reportView",
+        "contents": "DRY has not scanned this workspace yet.\n[Scan workspace](command:dry.scanWorkspace)"
+      }
+    ]
   },
   "scripts": {
     "compile": "node -e \"fs.rmSync('out',{recursive:true,force:true})\" && tsc -p ./",
@@ -143,5 +226,15 @@
       "supported": true
     },
     "virtualWorkspaces": false
+  },
+  "keywords": [
+    "duplicate code",
+    "refactor",
+    "code quality",
+    "typescript",
+    "javascript"
+  ],
+  "bugs": {
+    "url": "https://github.com/kiron0/dry/issues"
   }
 }

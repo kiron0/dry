@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 
 import type { DryConfig } from "./types";
 
-const defaultExcludeGlob = "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**}";
+const defaultExcludeGlob = "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**,**/coverage/**,**/*.min.js}";
 const minSupportedLines = 3;
 const maxSupportedLines = 60;
 
@@ -72,8 +72,16 @@ export async function updateDryConfig(
       ? vscode.ConfigurationTarget.Global
       : target;
 
-  await cfg.update("minLines", normalized.minLines, effectiveTarget);
-  await cfg.update("maxLines", normalized.maxLines, effectiveTarget);
-  await cfg.update("enableNormalizedDetection", normalized.enableNormalizedDetection, effectiveTarget);
-  await cfg.update("excludeGlob", normalized.excludeGlob, effectiveTarget);
+  for (const key of Object.keys(normalized) as (keyof DryConfig)[]) {
+    if (cfg.get(key) !== normalized[key]) {
+      await cfg.update(key, normalized[key], effectiveTarget);
+    }
+  }
+}
+
+export type ScanTrigger = "onEdit" | "onSave" | "manual";
+
+export function getScanTrigger(): ScanTrigger {
+  const value = vscode.workspace.getConfiguration("dry").get<string>("scanTrigger");
+  return value === "onSave" || value === "manual" ? value : "onEdit";
 }
