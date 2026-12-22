@@ -31,6 +31,7 @@ vi.mock("vscode", () => ({
   commands: { registerCommand },
   window: { createWebviewPanel },
   ViewColumn: { One: 1 },
+  workspace: { onDidChangeConfiguration: vi.fn(() => noopDisposable()) },
 }));
 
 describe("settings webview", () => {
@@ -53,7 +54,7 @@ describe("settings webview", () => {
       excludeGlob: "{**/node_modules/**}",
     });
 
-    registerSettingsUiCommand({} as never, getSettings, vi.fn(async () => undefined), vi.fn(async () => undefined));
+    registerSettingsUiCommand(getSettings, vi.fn(async () => undefined), vi.fn(async () => undefined));
     expect(registerCommand).toHaveBeenCalledWith("dry.openSettingsUI", expect.any(Function));
 
     await registeredCommand?.();
@@ -70,7 +71,6 @@ describe("settings webview", () => {
     const onScan = vi.fn(async () => undefined);
 
     registerSettingsUiCommand(
-      {} as never,
       () => ({
         minLines: 4,
         maxLines: 12,
@@ -92,7 +92,7 @@ describe("settings webview", () => {
       minLines: 3,
       maxLines: 3,
       enableNormalizedDetection: false,
-      excludeGlob: "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**}",
+      excludeGlob: "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**,**/coverage/**,**/*.min.js}",
     });
     expect(postMessage).toHaveBeenCalledWith({
       type: "saved",
@@ -100,7 +100,7 @@ describe("settings webview", () => {
         minLines: 3,
         maxLines: 3,
         enableNormalizedDetection: false,
-        excludeGlob: "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**}",
+        excludeGlob: "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**,**/coverage/**,**/*.min.js}",
       },
     });
 
@@ -114,6 +114,9 @@ describe("settings webview", () => {
       enableNormalizedDetection: true,
       excludeGlob: "{**/tmp/**}",
     });
-    expect(postMessage).toHaveBeenCalledWith({ type: "scan-done" });
+    expect(postMessage).toHaveBeenCalledWith({
+      type: "scan-done",
+      payload: { minLines: 8, maxLines: 8, enableNormalizedDetection: true, excludeGlob: "{**/tmp/**}" },
+    });
   });
 });

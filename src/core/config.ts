@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 
 import type { DryConfig } from "./types";
 
-const defaultExcludeGlob = "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**}";
+const defaultExcludeGlob = "{**/node_modules/**,**/.git/**,**/dist/**,**/build/**,**/out/**,**/.next/**,**/coverage/**,**/*.min.js}";
 const minSupportedLines = 3;
 const maxSupportedLines = 60;
 
@@ -17,14 +17,18 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
+function toFiniteInt(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : fallback;
+}
+
 export function normalizeDryConfig(input: Partial<DryConfig>): DryConfig {
   const minLines = clamp(
-    Math.trunc(input.minLines ?? defaultDryConfig.minLines),
+    toFiniteInt(input.minLines, defaultDryConfig.minLines),
     minSupportedLines,
     20,
   );
   const maxLines = clamp(
-    Math.trunc(input.maxLines ?? defaultDryConfig.maxLines),
+    toFiniteInt(input.maxLines, defaultDryConfig.maxLines),
     minLines,
     maxSupportedLines,
   );
@@ -62,9 +66,22 @@ export async function updateDryConfig(
 ): Promise<void> {
   const cfg = vscode.workspace.getConfiguration("dry");
   const normalized = normalizeDryConfig(nextConfig);
+  const hasWorkspace = (vscode.workspace.workspaceFolders?.length ?? 0) > 0;
+  const effectiveTarget =
+    target === vscode.ConfigurationTarget.Workspace && !hasWorkspace
+      ? vscode.ConfigurationTarget.Global
+      : target;
 
-  await cfg.update("minLines", normalized.minLines, target);
-  await cfg.update("maxLines", normalized.maxLines, target);
-  await cfg.update("enableNormalizedDetection", normalized.enableNormalizedDetection, target);
-  await cfg.update("excludeGlob", normalized.excludeGlob, target);
+  for (const key of Object.keys(normalized) as (keyof DryConfig)[]) {
+    if (cfg.get(key) !== normalized[key]) {
+      await cfg.update(key, normalized[key], effectiveTarget);
+    }
+  }
+}
+
+export type ScanTrigger = "onEdit" | "onSave" | "manual";
+
+export function getScanTrigger(): ScanTrigger {
+  const value = vscode.workspace.getConfiguration("dry").get<string>("scanTrigger");
+  return value === "onSave" || value === "manual" ? value : "onEdit";
 }

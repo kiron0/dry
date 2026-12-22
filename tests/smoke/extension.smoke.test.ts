@@ -40,9 +40,11 @@ vi.mock("vscode", () => ({
       selection: undefined,
       revealRange: vi.fn(),
     })),
+    createOutputChannel: vi.fn(() => ({ ...noopDisposable(), info: vi.fn(), error: vi.fn(), show: vi.fn() })),
     activeTextEditor: undefined,
   },
   workspace: {
+    registerTextDocumentContentProvider: vi.fn(() => noopDisposable()),
     openTextDocument: vi.fn(async () => ({ uri: { toString: () => "/tmp/file.ts" } })),
     asRelativePath: vi.fn((uri: { toString: () => string }) => uri.toString()),
     onDidChangeTextDocument: vi.fn(() => noopDisposable()),
@@ -52,7 +54,15 @@ vi.mock("vscode", () => ({
     onDidCreateFiles: vi.fn(() => noopDisposable()),
     onDidRenameFiles: vi.fn(() => noopDisposable()),
     onDidChangeConfiguration: vi.fn(() => noopDisposable()),
+    onDidChangeWorkspaceFolders: vi.fn(() => noopDisposable()),
+    createFileSystemWatcher: vi.fn(() => ({
+      ...noopDisposable(),
+      onDidCreate: vi.fn(() => noopDisposable()),
+      onDidChange: vi.fn(() => noopDisposable()),
+      onDidDelete: vi.fn(() => noopDisposable()),
+    })),
   },
+  Uri: class Uri {},
   commands: {
     registerCommand,
   },
@@ -79,7 +89,10 @@ vi.mock("vscode", () => ({
   },
 }));
 
+const getScanTrigger = vi.fn(() => "onEdit");
+
 vi.mock("../../src/core/config", () => ({
+  getScanTrigger,
   getDryConfig: () => ({
     minLines: 4,
     maxLines: 12,
@@ -165,5 +178,62 @@ describe("extension smoke", () => {
     expect(showInformationMessage).toHaveBeenCalledWith(
       expect.stringContaining("DRY scan complete: score 97/100"),
     );
+  });
+
+  it("waits for a queued scan before resolving", async () => {
+    let finishFirst: () => void = () => undefined;
+    scanWorkspace.mockImplementationOnce(
+      () => new Promise((resolve) => (finishFirst = () => resolve(mockReport))),
+    );
+    const { activate } = await import("../../src/extension");
+    activate({ subscriptions: [] as Disposable[] } as never);
+
+    const queued = commandHandlers.get("dry.scanWorkspace")?.() as Promise<void>;
+    expect(scanWorkspace).toHaveBeenCalledTimes(1);
+
+    finishFirst();
+    await queued;
+    expect(scanWorkspace).toHaveBeenCalledTimes(2);
+    expect(showInformationMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains how to use a refactor command without a selection", async () => {
+    const { activate } = await import("../../src/extension");
+    const vscode = await import("vscode");
+    activate({ subscriptions: [] as Disposable[] } as never);
+
+    await commandHandlers.get("dry.extractToFunction")?.();
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
+      "DRY: place the cursor inside an exact duplicate first.",
+    );
+  });
+
+  it("does not scan on startup when scanning is manual", async () => {
+    getScanTrigger.mockReturnValue("manual");
+    const { activate } = await import("../../src/extension");
+    activate({ subscriptions: [] as Disposable[] } as never);
+    expect(scanWorkspace).not.toHaveBeenCalled();
+    getScanTrigger.mockReturnValue("onEdit");
+  });
+
+  it("registers every contributed command", async () => {
+    const { default: manifest } = await import("../../package.json");
+    const { activate } = await import("../../src/extension");
+    activate({ subscriptions: [] as Disposable[] } as never);
+    for (const { command } of manifest.contributes.commands) {
+      expect(commandHandlers.has(command) || command === "dry.openSettingsUI").toBe(true);
+    }
+  });
+
+  it("scans again when an action refers to an outdated duplicate", async () => {
+    const { activate } = await import("../../src/extension");
+    const vscode = await import("vscode");
+    activate({ subscriptions: [] as Disposable[] } as never);
+    await vi.waitFor(() => expect(updateReport).toHaveBeenCalled());
+    scanWorkspace.mockClear();
+
+    await commandHandlers.get("dry.moveToSharedUtil")?.("exact:old");
+    expect(scanWorkspace).toHaveBeenCalledTimes(1);
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledWith("DRY: This duplicate no longer exists.");
   });
 });

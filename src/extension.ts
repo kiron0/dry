@@ -1,78 +1,33 @@
 import * as vscode from "vscode";
 
-import { defaultDryConfig, getDryConfig, updateDryConfig } from "./core/config";
+import { defaultDryConfig, getDryConfig, getScanTrigger, updateDryConfig } from "./core/config";
+import { scannableGlob } from "./core/files";
 import { DuplicateScanner } from "./core/scanner";
 import type { DryReport, DuplicateCluster, DuplicateOccurrence } from "./core/types";
 import { DryCodeActionProvider } from "./features/code-actions";
+import { compareOccurrences, registerCompareProvider } from "./features/compare";
+import { ignoreBlock, ignoreFile } from "./features/ignore";
 import { DryRefactorService } from "./features/refactor";
-import { DryReportProvider } from "./ui/report";
+import { DryDiagnosticsPublisher } from "./ui/diagnostics";
+import { DryReportProvider, type ReportNode } from "./ui/report";
 import { registerSettingsUiCommand } from "./ui/settings-webview";
 import { DryStatusBarController } from "./ui/status-bar";
 
-function getOrCreateDiagnosticBucket(
-  map: Map<string, { uri: vscode.Uri; diagnostics: vscode.Diagnostic[] }>,
-  key: string,
-  uri: vscode.Uri,
-): { uri: vscode.Uri; diagnostics: vscode.Diagnostic[] } {
-  const existing = map.get(key);
-  if (existing) {
-    return existing;
-  }
+const scannableLanguages = new Set(["javascript", "javascriptreact", "typescript", "typescriptreact"]);
+const ignoredPath = /\/(?:node_modules|\.git)\//;
 
-  const created = { uri, diagnostics: [] as vscode.Diagnostic[] };
-  map.set(key, created);
-  return created;
-}
-
-function buildRelatedInfo(
-  cluster: DuplicateCluster,
-  target: DuplicateOccurrence,
-): vscode.DiagnosticRelatedInformation[] {
-  return cluster.occurrences
-    .filter((occurrence) => occurrence.uri.toString() !== target.uri.toString() || occurrence.startLine !== target.startLine)
-    .slice(0, 6)
-    .map(
-      (occurrence) =>
-        new vscode.DiagnosticRelatedInformation(
-          new vscode.Location(occurrence.uri, occurrence.range),
-          `Related duplicate (${vscode.workspace.asRelativePath(occurrence.uri, false)}:${occurrence.startLine + 1})`,
-        ),
-    );
-}
-
-function publishDiagnostics(collection: vscode.DiagnosticCollection, report: DryReport): void {
-  const byUri = new Map<string, { uri: vscode.Uri; diagnostics: vscode.Diagnostic[] }>();
-
-  for (const cluster of report.clusters) {
-    for (const occurrence of cluster.occurrences) {
-      const key = occurrence.uri.toString();
-      const bucket = getOrCreateDiagnosticBucket(byUri, key, occurrence.uri);
-
-      const severity = cluster.kind === "exact" ? vscode.DiagnosticSeverity.Warning : vscode.DiagnosticSeverity.Information;
-      const diagnostic = new vscode.Diagnostic(
-        occurrence.range,
-        `Duplicate ${cluster.kind} block detected (${cluster.occurrences.length} occurrences, ${cluster.lineSpan} lines).`,
-        severity,
-      );
-      diagnostic.source = "dry";
-      diagnostic.code = cluster.id;
-      diagnostic.relatedInformation = buildRelatedInfo(cluster, occurrence);
-      bucket.diagnostics.push(diagnostic);
-    }
-  }
-
-  collection.clear();
-  for (const value of byUri.values()) {
-    collection.set(value.uri, value.diagnostics);
-  }
+function isScannableDocument(document: vscode.TextDocument): boolean {
+  return document.uri.scheme === "file" && scannableLanguages.has(document.languageId);
 }
 
 export function activate(context: vscode.ExtensionContext): void {
-  const diagnostics = vscode.languages.createDiagnosticCollection("dry");
+  const diagnostics = new DryDiagnosticsPublisher();
   const scanner = new DuplicateScanner(() => getDryConfig());
-  const refactor = new DryRefactorService();
   const reportProvider = new DryReportProvider();
   const statusBar = new DryStatusBarController();
+
+  const log = vscode.window.createOutputChannel("DRY", { log: true });
+  const refactor = new DryRefactorService((error) => log.error(error instanceof Error ? error : String(error)));
 
   const treeView = vscode.window.createTreeView("dry.reportView", {
     treeDataProvider: reportProvider,
@@ -80,33 +35,83 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   let refreshTimer: NodeJS.Timeout | undefined;
-  const scheduleScan = (): void => {
+  let activeScan: Promise<boolean> | undefined;
+  let queuedScan: Promise<boolean> | undefined;
+  let queuedToast = false;
+  let lastReport: DryReport | undefined;
+
+  const cancelScheduledScan = (): void => {
     if (refreshTimer) {
       clearTimeout(refreshTimer);
+      refreshTimer = undefined;
     }
-
-    refreshTimer = setTimeout(() => {
-      void runScan();
-    }, 450);
   };
 
-  const runScan = async (showToast = false): Promise<void> => {
+  const performScan = async (showToast: boolean): Promise<boolean> => {
+    const startedAt = Date.now();
+    statusBar.showScanning();
+
     try {
-      const config = getDryConfig();
       const report = await scanner.scanWorkspace();
-      publishDiagnostics(diagnostics, report);
-      reportProvider.update(report);
-      statusBar.update(report, config);
+
+      if (report !== lastReport) {
+        diagnostics.update(report);
+        reportProvider.update(report);
+        lastReport = report;
+        log.info(`Scan finished in ${Date.now() - startedAt} ms, ${report.clusters.length} duplicates.`);
+      }
+
+      statusBar.update(report, getDryConfig());
 
       if (showToast) {
         vscode.window.showInformationMessage(
           `DRY scan complete: score ${report.projectScore}/100, ${report.clusters.length} clusters.`,
         );
       }
+
+      return true;
     } catch (error) {
-      console.error("DRY scan failed", error);
-      vscode.window.showErrorMessage("DRY scan failed. Check the console for details.");
+      log.error(error instanceof Error ? error : String(error));
+      statusBar.showFailure();
+      if (showToast) {
+        const choice = await vscode.window.showErrorMessage("DRY scan failed.", "Show details");
+        if (choice) {
+          log.show();
+        }
+      }
+      return false;
     }
+  };
+
+  const runScan = (showToast = false): Promise<boolean> => {
+    cancelScheduledScan();
+
+    if (!activeScan) {
+      activeScan = performScan(showToast).finally(() => {
+        activeScan = undefined;
+      });
+      return activeScan;
+    }
+
+    queuedToast ||= showToast;
+    queuedScan ??= activeScan.then(() => {
+      const toast = queuedToast;
+      queuedScan = undefined;
+      queuedToast = false;
+      return runScan(toast);
+    });
+    return queuedScan;
+  };
+
+  const scheduleScan = (): void => {
+    cancelScheduledScan();
+    if (getScanTrigger() === "manual") {
+      return;
+    }
+
+    refreshTimer = setTimeout(() => {
+      void runScan();
+    }, 900);
   };
 
   const commandScan = vscode.commands.registerCommand("dry.scanWorkspace", async () => {
@@ -123,40 +128,142 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   );
 
+  const findOccurrence = (
+    cluster: DuplicateCluster,
+    uri: vscode.Uri,
+    line: number,
+  ): DuplicateOccurrence | undefined =>
+    cluster.occurrences.find(
+      (occurrence) =>
+        occurrence.uri.toString() === uri.toString() &&
+        line >= occurrence.startLine &&
+        line <= occurrence.endLine,
+    );
+
+  const resolveTarget = async (
+    source: ReportNode | string | undefined,
+    kind?: "exact",
+    uri?: vscode.Uri,
+    line?: number,
+  ): Promise<{ cluster: DuplicateCluster; occurrence: DuplicateOccurrence } | undefined> => {
+    if (typeof source === "string") {
+      let cluster = scanner.getClusterById(source);
+      if (!cluster) {
+        await runScan();
+        cluster = scanner.getClusterById(source);
+      }
+
+      if (!cluster) {
+        vscode.window.showWarningMessage("DRY: This duplicate no longer exists.");
+        return undefined;
+      }
+
+      const occurrence =
+        (uri && line !== undefined && findOccurrence(cluster, uri, line)) || cluster.occurrences[0]!;
+      return { cluster, occurrence };
+    }
+
+    if (source?.type === "cluster") {
+      return { cluster: source.cluster, occurrence: source.cluster.occurrences[0]! };
+    }
+
+    if (source?.type === "occurrence") {
+      return source;
+    }
+
+    const editor = vscode.window.activeTextEditor;
+    const match = editor && scanner.findClusterAt(editor.document.uri, editor.selection, kind);
+    if (!match) {
+      vscode.window.showWarningMessage(
+        `DRY: place the cursor inside ${kind === "exact" ? "an exact duplicate" : "a duplicate"} first.`,
+      );
+    }
+    return match;
+  };
+
+  const findFileWithCopies = (cluster: DuplicateCluster): vscode.Uri | undefined => {
+    const seen = new Set<string>();
+    return cluster.occurrences.find(({ uri }) => {
+      const key = uri.toString();
+      return seen.has(key) || !seen.add(key);
+    })?.uri;
+  };
+
   const commandExtract = vscode.commands.registerCommand(
     "dry.extractToFunction",
-    async (clusterId: string, anchorUri?: vscode.Uri) => {
-      const cluster = scanner.getClusterById(clusterId);
-      if (!cluster) {
-        vscode.window.showWarningMessage("DRY: cluster not found. Run scan again.");
+    async (source?: ReportNode | string, anchorUri?: vscode.Uri) => {
+      const target = await resolveTarget(source, "exact");
+      if (!target) {
         return;
       }
 
-      const uri = anchorUri ?? vscode.window.activeTextEditor?.document.uri;
-      if (!uri) {
-        vscode.window.showWarningMessage("DRY: open a file with duplicate diagnostics first.");
-        return;
-      }
-
-      await refactor.extractToFunction(cluster, uri);
+      const uri =
+        (anchorUri instanceof vscode.Uri ? anchorUri : undefined) ??
+        (source ? findFileWithCopies(target.cluster) : undefined) ??
+        target.occurrence.uri;
+      await refactor.extractToFunction(target.cluster, uri);
       await runScan();
     },
   );
 
-  const commandMove = vscode.commands.registerCommand("dry.moveToSharedUtil", async (clusterId: string) => {
-    const cluster = scanner.getClusterById(clusterId);
-    if (!cluster) {
-      vscode.window.showWarningMessage("DRY: cluster not found. Run scan again.");
-      return;
-    }
+  const commandMove = vscode.commands.registerCommand(
+    "dry.moveToSharedUtil",
+    async (source?: ReportNode | string) => {
+      const target = await resolveTarget(source, "exact");
+      if (!target) {
+        return;
+      }
 
-    await refactor.moveToSharedUtil(cluster);
-    await runScan();
-  });
+      await refactor.moveToSharedUtil(target.cluster);
+      await runScan();
+    },
+  );
+
+  const commandCompare = vscode.commands.registerCommand(
+    "dry.compareDuplicates",
+    async (source?: ReportNode | string, uri?: vscode.Uri, line?: number) => {
+      const target = await resolveTarget(source, undefined, uri, line);
+      if (target) {
+        await compareOccurrences(target.cluster, target.occurrence);
+      }
+    },
+  );
+
+  const commandIgnoreBlock = vscode.commands.registerCommand(
+    "dry.ignoreBlock",
+    async (source?: ReportNode | string, uri?: vscode.Uri, line?: number) => {
+      const target = await resolveTarget(source, undefined, uri, line);
+      if (target) {
+        await ignoreBlock(target.occurrence);
+        await runScan();
+      }
+    },
+  );
+
+  const commandIgnoreFile = vscode.commands.registerCommand(
+    "dry.ignoreFile",
+    async (source?: ReportNode | vscode.Uri) => {
+      const uri =
+        source instanceof vscode.Uri
+          ? source
+          : source?.type === "file"
+            ? source.stat.uri
+            : source?.type === "occurrence"
+              ? source.occurrence.uri
+              : vscode.window.activeTextEditor?.document.uri;
+      if (uri) {
+        await ignoreFile(uri);
+        await runScan();
+      }
+    },
+  );
 
   const commandResetSettings = vscode.commands.registerCommand("dry.resetSettings", async () => {
     await updateDryConfig(defaultDryConfig);
-    await runScan(true);
+    if (getScanTrigger() !== "onEdit") {
+      await vscode.workspace.getConfiguration("dry").update("scanTrigger", "onEdit");
+    }
+    await runScan();
     vscode.window.showInformationMessage("DRY settings reset to defaults.");
   });
 
@@ -200,7 +307,7 @@ export function activate(context: vscode.ExtensionContext): void {
         enableNormalizedDetection: !current.enableNormalizedDetection,
       };
       await updateDryConfig(next);
-      await runScan(true);
+      await runScan();
       vscode.window.showInformationMessage(
         `DRY normalized detection ${next.enableNormalizedDetection ? "enabled" : "disabled"}.`,
       );
@@ -213,7 +320,6 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   const settingsUi = registerSettingsUiCommand(
-    context,
     () => getDryConfig(),
     async (settings) => {
       await updateDryConfig(settings);
@@ -221,22 +327,26 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     async (settings) => {
       await updateDryConfig(settings);
-      await runScan(true);
+      if (!(await runScan(true))) {
+        throw new Error("Scan failed");
+      }
     },
   );
 
   const codeActions = vscode.languages.registerCodeActionsProvider(
-    [
-      { language: "javascript", scheme: "file" },
-      { language: "javascriptreact", scheme: "file" },
-      { language: "typescript", scheme: "file" },
-      { language: "typescriptreact", scheme: "file" },
-    ],
+    [...scannableLanguages].map((language) => ({ language, scheme: "file" })),
     new DryCodeActionProvider(scanner),
     {
       providedCodeActionKinds: DryCodeActionProvider.providedCodeActionKinds,
     },
   );
+
+  const fileWatcher = vscode.workspace.createFileSystemWatcher(scannableGlob);
+  const onFileEvent = (uri: vscode.Uri): void => {
+    if (!ignoredPath.test(uri.path)) {
+      scheduleScan();
+    }
+  };
 
   const subscriptions: vscode.Disposable[] = [
     diagnostics,
@@ -248,26 +358,46 @@ export function activate(context: vscode.ExtensionContext): void {
     commandOpenOccurrence,
     commandExtract,
     commandMove,
+    commandCompare,
+    commandIgnoreBlock,
+    commandIgnoreFile,
+    registerCompareProvider(),
+    log,
     commandResetSettings,
     commandQuickOptions,
     settingsUi,
     codeActions,
-    vscode.workspace.onDidChangeTextDocument(() => scheduleScan()),
-    vscode.workspace.onDidOpenTextDocument(() => scheduleScan()),
-    vscode.workspace.onDidSaveTextDocument(() => scheduleScan()),
-    vscode.workspace.onDidDeleteFiles(() => scheduleScan()),
-    vscode.workspace.onDidCreateFiles(() => scheduleScan()),
-    vscode.workspace.onDidRenameFiles(() => scheduleScan()),
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      if (
+        event.contentChanges.length > 0 &&
+        isScannableDocument(event.document) &&
+        getScanTrigger() === "onEdit"
+      ) {
+        scheduleScan();
+      }
+    }),
+    vscode.workspace.onDidDeleteFiles(scheduleScan),
+    vscode.workspace.onDidRenameFiles(scheduleScan),
+    vscode.workspace.onDidChangeWorkspaceFolders(scheduleScan),
+    fileWatcher,
+    fileWatcher.onDidCreate(onFileEvent),
+    fileWatcher.onDidChange(onFileEvent),
+    fileWatcher.onDidDelete(onFileEvent),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("dry")) {
         scheduleScan();
       }
     }),
+    {
+      dispose: cancelScheduledScan,
+    },
   ];
 
   context.subscriptions.push(...subscriptions);
 
-  void runScan();
+  if (getScanTrigger() !== "manual") {
+    void runScan();
+  }
 }
 
 export function deactivate(): void {}

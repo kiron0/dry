@@ -13,6 +13,15 @@ export class DryStatusBarController implements vscode.Disposable {
     this.item.show();
   }
 
+  showScanning(): void {
+    this.item.text = "$(loading~spin) DRY";
+  }
+
+  showFailure(): void {
+    this.item.text = "$(warning) DRY";
+    this.item.tooltip = "The last DRY scan failed. Click for options.";
+  }
+
   update(report: DryReport, config: DryConfig): void {
     const normalized = config.enableNormalizedDetection ? "On" : "Off";
     this.item.text = `$(symbol-keyword) DRY ${report.projectScore}`;

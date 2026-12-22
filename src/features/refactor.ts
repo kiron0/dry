@@ -1,221 +1,451 @@
-import * as vscode from "vscode";
 import * as path from "node:path";
 
-import { dedentBlock, indentBlock, simpleHash } from "../core/normalize";
-import type { DuplicateCluster, DuplicateOccurrence } from "../core/types";
+import * as vscode from "vscode";
 
-function isExactCluster(cluster: DuplicateCluster): boolean {
-  return cluster.kind === "exact";
-}
+import { hasExplicitModuleExtension, isTypeScriptPath } from "../core/files";
+import { dedentBlock, indentBlock, reservedWords, simpleHash } from "../core/normalize";
+import type { DuplicateCluster, DuplicateOccurrence } from "../core/types";
+import { createSourceAnalyzer, type BlockPlan, type SourceAnalyzer } from "./block-analysis";
+
+type FileTarget = {
+  document: vscode.TextDocument;
+  occurrences: DuplicateOccurrence[];
+  analyzer: SourceAnalyzer;
+};
+
+type RefactorTarget = {
+  files: FileTarget[];
+  plan: BlockPlan;
+  body: string;
+};
+
+class RefactorRefusal extends Error {}
+
+const identifierPattern = /^[A-Za-z_$][\w$]*$/;
+const exportedFunctionPattern = /export function ([\w$]+)\(/g;
 
 function compareByReverseRange(a: DuplicateOccurrence, b: DuplicateOccurrence): number {
-  if (a.startLine !== b.startLine) {
-    return b.startLine - a.startLine;
-  }
-
-  return b.endLine - a.endLine;
+  return b.startLine - a.startLine || b.endLine - a.endLine;
 }
 
 function computeIndent(document: vscode.TextDocument, line: number): string {
-  const text = document.lineAt(line).text;
-  const matched = text.match(/^\s*/);
-  return matched ? matched[0] : "";
+  return document.lineAt(line).text.match(/^\s*/)?.[0] ?? "";
 }
 
-function pickFunctionName(document: vscode.TextDocument, baseName: string): string {
+function pickFunctionName(text: string, baseName: string): string {
   let name = baseName;
-  let index = 1;
 
-  while (document.getText().includes(`function ${name}`) || document.getText().includes(`const ${name} =`)) {
+  for (let index = 1; new RegExp(`\\b${name}\\b`).test(text); index += 1) {
     name = `${baseName}${index}`;
-    index += 1;
   }
 
   return name;
 }
 
-function collectOccurrencesInFile(cluster: DuplicateCluster, uri: vscode.Uri): DuplicateOccurrence[] {
-  return cluster.occurrences.filter((occurrence) => occurrence.uri.toString() === uri.toString());
+function occurrenceMatchesDocument(
+  document: vscode.TextDocument,
+  occurrence: DuplicateOccurrence,
+): boolean {
+  const lines = document.getText().split(/\r?\n/);
+  return lines.slice(occurrence.startLine, occurrence.endLine + 1).join("\n") === occurrence.text;
 }
 
-function getOrCreateOccurrences(
-  map: Map<string, DuplicateOccurrence[]>,
-  key: string,
-): DuplicateOccurrence[] {
-  const existing = map.get(key);
-  if (existing) {
-    return existing;
-  }
-
-  const created: DuplicateOccurrence[] = [];
-  map.set(key, created);
-  return created;
+function toBody(occurrence: DuplicateOccurrence): string {
+  return dedentBlock(occurrence.text)
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n");
 }
 
-async function ensureUtilFileUri(baseUri: vscode.Uri): Promise<vscode.Uri> {
-  const folder = vscode.workspace.getWorkspaceFolder(baseUri);
-  if (!folder) {
-    throw new Error("Open a workspace folder to use Move to Shared Util.");
+function withoutBlankLines(body: string): string {
+  return body.replace(/\n{2,}/g, "\n");
+}
+
+function hasSamePlan(a: BlockPlan, b: BlockPlan): boolean {
+  return a.returnsValue === b.returnsValue && a.parameters.join() === b.parameters.join();
+}
+
+function groupByFile(occurrences: DuplicateOccurrence[]): DuplicateOccurrence[][] {
+  const groups = new Map<string, DuplicateOccurrence[]>();
+
+  for (const occurrence of occurrences) {
+    const key = occurrence.uri.toString();
+    const group = groups.get(key);
+    if (group) {
+      group.push(occurrence);
+    } else {
+      groups.set(key, [occurrence]);
+    }
   }
 
+  return [...groups.values()].map((group) => group.sort(compareByReverseRange));
+}
+
+function narrowToStatements(
+  document: vscode.TextDocument,
+  analyzer: SourceAnalyzer,
+  occurrence: DuplicateOccurrence,
+): DuplicateOccurrence {
+  const match = analyzer.narrow(
+    document.offsetAt(occurrence.range.start),
+    document.offsetAt(occurrence.range.end),
+  );
+  if (!match) {
+    throw new RefactorRefusal("it contains no complete statements");
+  }
+
+  const startLine = document.positionAt(match.start).line;
+  const endLine = document.positionAt(match.end).line;
+  if (endLine === startLine) {
+    throw new RefactorRefusal("only one line of it is a complete statement");
+  }
+
+  const lines = occurrence.text
+    .split("\n")
+    .slice(startLine - occurrence.startLine, endLine - occurrence.startLine + 1);
+
+  return {
+    uri: occurrence.uri,
+    range: new vscode.Range(startLine, 0, endLine, lines[lines.length - 1]!.length),
+    startLine,
+    endLine,
+    text: lines.join("\n"),
+  };
+}
+
+function analyzeFile(file: FileTarget): BlockPlan[] {
+  return file.occurrences.map((occurrence) => {
+    const result = file.analyzer.analyze(
+      file.document.offsetAt(occurrence.range.start),
+      file.document.offsetAt(occurrence.range.end),
+    );
+    if (!result.ok) {
+      throw new RefactorRefusal(result.reason);
+    }
+    return result.plan;
+  });
+}
+
+async function prepareTarget(occurrences: DuplicateOccurrence[]): Promise<RefactorTarget> {
+  const typescript = await import("typescript");
+  const files: FileTarget[] = [];
+
+  for (const group of groupByFile(occurrences)) {
+    const document = await vscode.workspace.openTextDocument(group[0]!.uri);
+
+    if (!group.every((occurrence) => occurrenceMatchesDocument(document, occurrence))) {
+      throw new RefactorRefusal("the source changed since the last scan. Run a scan and try again");
+    }
+
+    const analyzer = createSourceAnalyzer(
+      typescript.default ?? typescript,
+      document.uri.path,
+      document.getText(),
+    );
+
+    if (analyzer.hasSyntaxErrors) {
+      throw new RefactorRefusal(
+        `${vscode.workspace.asRelativePath(document.uri, false)} has syntax errors`,
+      );
+    }
+
+    files.push({
+      document,
+      analyzer,
+      occurrences: group.map((occurrence) => narrowToStatements(document, analyzer, occurrence)),
+    });
+  }
+
+  const bodies = files.flatMap((file) => file.occurrences.map(toBody));
+  const body = bodies[0]!;
+  const comparable = withoutBlankLines(body);
+  if (bodies.some((other) => withoutBlankLines(other) !== comparable)) {
+    throw new RefactorRefusal("the duplicates do not share the same complete statements");
+  }
+
+  const plans = files.flatMap(analyzeFile);
+  const first = plans[0]!;
+  if (plans.some((plan) => !hasSamePlan(first, plan))) {
+    throw new RefactorRefusal("the duplicates depend on different surrounding variables");
+  }
+
+  return {
+    files,
+    body,
+    plan: {
+      ...first,
+      usesModuleNames: [...new Set(plans.flatMap((plan) => plan.usesModuleNames))],
+    },
+  };
+}
+
+function renderFunction(
+  name: string,
+  { plan, body }: RefactorTarget,
+  isTypeScript: boolean,
+): string {
+  const parameters = plan.parameters.map((parameter) =>
+    isTypeScript ? `${parameter}: any` : parameter,
+  );
+  return `function ${name}(${parameters.join(", ")}) {\n${indentBlock(body, "  ")}\n}\n`;
+}
+
+function renderCall(name: string, plan: BlockPlan): string {
+  const call = `${name}(${plan.parameters.join(", ")});`;
+  return plan.returnsValue ? `return ${call}` : call;
+}
+
+function replaceOccurrences(edit: vscode.WorkspaceEdit, file: FileTarget, call: string): void {
+  for (const occurrence of file.occurrences) {
+    const indent = computeIndent(file.document, occurrence.startLine);
+    edit.replace(file.document.uri, occurrence.range, `${indent}${call}`);
+  }
+}
+
+async function exists(uri: vscode.Uri): Promise<boolean> {
+  try {
+    await vscode.workspace.fs.stat(uri);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveUtilUri(folder: vscode.WorkspaceFolder, extension: string): Promise<vscode.Uri> {
   const srcUri = vscode.Uri.joinPath(folder.uri, "src");
-  let targetDirectory = vscode.Uri.joinPath(folder.uri, "utils");
-
-  try {
-    await vscode.workspace.fs.stat(srcUri);
-    targetDirectory = vscode.Uri.joinPath(srcUri, "utils");
-  } catch {
-    // src folder missing; keep workspace-level utils folder.
-  }
-
-  try {
-    await vscode.workspace.fs.stat(targetDirectory);
-  } catch {
-    await vscode.workspace.fs.createDirectory(targetDirectory);
-  }
-
-  return vscode.Uri.joinPath(targetDirectory, "dry.ts");
+  const parent = (await exists(srcUri)) ? srcUri : folder.uri;
+  return vscode.Uri.joinPath(parent, "utils", `dry${extension}`);
 }
 
 function toImportPath(from: vscode.Uri, to: vscode.Uri): string {
-  const fromDir = path.posix.dirname(from.path);
-  const rel = path.posix.relative(fromDir, to.path).replace(/\.(tsx?|jsx?)$/i, "");
-  return rel.startsWith(".") ? rel : `./${rel}`;
+  const relative = path.posix
+    .relative(path.posix.dirname(from.path), to.path)
+    .replace(/\.tsx?$/i, "");
+  return relative.startsWith(".") ? relative : `./${relative}`;
 }
 
-function findImportInsertOffset(documentText: string): number {
-  const importRegex = /^\s*import\s.+?;\s*$/gm;
-  let offset = 0;
+function getSharedFolder(cluster: DuplicateCluster): vscode.WorkspaceFolder {
+  const folders = cluster.occurrences.map((occurrence) =>
+    vscode.workspace.getWorkspaceFolder(occurrence.uri),
+  );
+  const first = folders[0];
 
-  let match = importRegex.exec(documentText);
-  while (match) {
-    offset = match.index + match[0].length;
-    match = importRegex.exec(documentText);
+  if (!first || folders.some((folder) => folder?.uri.toString() !== first.uri.toString())) {
+    throw new RefactorRefusal("all duplicates must be in one workspace folder");
   }
 
-  return offset;
+  return first;
+}
+
+function assertMovable({ files, plan }: RefactorTarget): void {
+  if (plan.usesModuleNames.length > 0) {
+    throw new RefactorRefusal(
+      `it uses ${plan.usesModuleNames.join(", ")} from its own file, which a shared file cannot see`,
+    );
+  }
+
+  const explicit = files.find((file) => hasExplicitModuleExtension(file.document.uri.path));
+  if (explicit) {
+    throw new RefactorRefusal(
+      `${vscode.workspace.asRelativePath(explicit.document.uri, false)} has its own module type`,
+    );
+  }
+
+  if (plan.usesJsx) {
+    throw new RefactorRefusal("it contains JSX");
+  }
+
+  if (plan.usesImportMeta) {
+    throw new RefactorRefusal("it uses import.meta");
+  }
+
+  const script = files.find((file) => !file.analyzer.isModule);
+  if (script) {
+    throw new RefactorRefusal(
+      `${vscode.workspace.asRelativePath(script.document.uri, false)} is not an ES module`,
+    );
+  }
+}
+
+async function askFunctionName(suggestion: string, texts: string[]): Promise<string | undefined> {
+  return vscode.window.showInputBox({
+    title: "Name the shared function",
+    prompt: "Say what the repeated code does",
+    value: suggestion,
+    validateInput: (value) => {
+      if (!identifierPattern.test(value) || reservedWords.has(value)) {
+        return "Use a valid function name";
+      }
+
+      const isTaken = texts.some((text) =>
+        new RegExp(`(?<![\\w$])${value.replace(/\$/g, "\\$")}(?![\\w$])`).test(text),
+      );
+      return isTaken ? `${value} is already used in one of these files` : undefined;
+    },
+  });
+}
+
+function findExistingFunction(
+  utilText: string,
+  target: RefactorTarget,
+  isTypeScript: boolean,
+): string | undefined {
+  const text = utilText.replace(/\r\n/g, "\n");
+
+  for (const match of text.matchAll(exportedFunctionPattern)) {
+    const name = match[1]!;
+    if (text.includes(`export ${renderFunction(name, target, isTypeScript)}`)) {
+      return name;
+    }
+  }
+
+  return undefined;
+}
+
+async function runRefactor(
+  action: () => Promise<string | undefined>,
+  reportError: (error: unknown) => void,
+): Promise<void> {
+  try {
+    const message = await action();
+    if (message) {
+      vscode.window.showInformationMessage(message);
+    }
+  } catch (error) {
+    if (error instanceof RefactorRefusal) {
+      vscode.window.showWarningMessage(`DRY: Cannot refactor this block: ${error.message}.`);
+      return;
+    }
+
+    reportError(error);
+    vscode.window.showErrorMessage("DRY: The refactor failed. No files were changed.");
+  }
+}
+
+function assertExact(cluster: DuplicateCluster): void {
+  if (cluster.kind !== "exact") {
+    throw new RefactorRefusal("only exact duplicates can be refactored automatically");
+  }
 }
 
 export class DryRefactorService {
+  constructor(private readonly reportError: (error: unknown) => void = () => undefined) {}
+
   async extractToFunction(cluster: DuplicateCluster, anchorUri: vscode.Uri): Promise<void> {
-    if (!isExactCluster(cluster)) {
-      vscode.window.showInformationMessage("Extraction quick fix is available only for exact duplicates.");
-      return;
-    }
+    await runRefactor(async () => {
+      assertExact(cluster);
 
-    const fileOccurrences = collectOccurrencesInFile(cluster, anchorUri);
-    if (fileOccurrences.length < 2) {
-      vscode.window.showInformationMessage("Need at least two exact duplicates in the same file to extract.");
-      return;
-    }
+      const occurrences = cluster.occurrences.filter(
+        (occurrence) => occurrence.uri.toString() === anchorUri.toString(),
+      );
+      if (occurrences.length < 2) {
+        throw new RefactorRefusal("this file needs at least two exact duplicates");
+      }
 
-    const document = await vscode.workspace.openTextDocument(anchorUri);
-    const firstOccurrence = fileOccurrences[0];
-    if (!firstOccurrence) {
-      return;
-    }
+      const target = await prepareTarget(occurrences);
+      const file = target.files[0]!;
+      const text = file.document.getText();
+      const name = await askFunctionName(pickFunctionName(text, "extractedDryBlock"), [text]);
+      if (!name) {
+        return undefined;
+      }
 
-    const block = dedentBlock(firstOccurrence.text);
-    const functionName = pickFunctionName(document, "extractedDryBlock");
+      const edit = new vscode.WorkspaceEdit();
 
-    const functionBody = `\nfunction ${functionName}(): void {\n${indentBlock(block, "  ")}\n}\n`;
+      replaceOccurrences(edit, file, renderCall(name, target.plan));
 
-    const edit = new vscode.WorkspaceEdit();
+      const separator = text.endsWith("\n") ? "\n" : "\n\n";
+      edit.insert(
+        anchorUri,
+        file.document.positionAt(text.length),
+        `${separator}${renderFunction(name, target, isTypeScriptPath(anchorUri.path))}`,
+      );
 
-    for (const occurrence of [...fileOccurrences].sort(compareByReverseRange)) {
-      const indent = computeIndent(document, occurrence.startLine);
-      edit.replace(anchorUri, occurrence.range, `${indent}${functionName}();`);
-    }
+      if (!(await vscode.workspace.applyEdit(edit))) {
+        throw new Error("Unable to apply extract-to-function edit.");
+      }
 
-    const eof = document.positionAt(document.getText().length);
-    edit.insert(anchorUri, eof, `\n${functionBody}`);
-
-    const applied = await vscode.workspace.applyEdit(edit);
-    if (!applied) {
-      throw new Error("Unable to apply extract-to-function edit.");
-    }
-
-    vscode.window.showInformationMessage(
-      `DRY: Extracted ${fileOccurrences.length} duplicate blocks to function ${functionName}().`,
-    );
+      return `DRY: Extracted ${occurrences.length} duplicate blocks to ${name}().`;
+    }, this.reportError);
   }
 
   async moveToSharedUtil(cluster: DuplicateCluster): Promise<void> {
-    if (!isExactCluster(cluster)) {
-      vscode.window.showInformationMessage("Move to shared util is available only for exact duplicates.");
-      return;
-    }
+    await runRefactor(async () => {
+      assertExact(cluster);
 
-    const first = cluster.occurrences[0];
-    if (!first) {
-      return;
-    }
+      const folder = getSharedFolder(cluster);
+      const isTypeScript = cluster.occurrences.some((occurrence) =>
+        isTypeScriptPath(occurrence.uri.path),
+      );
+      const utilUri = await resolveUtilUri(folder, isTypeScript ? ".ts" : ".js");
+      const utilKey = utilUri.toString();
+      const utilDocument = (await exists(utilUri))
+        ? await vscode.workspace.openTextDocument(utilUri)
+        : undefined;
+      const utilText = utilDocument?.getText() ?? "";
+      const outside = cluster.occurrences.filter(
+        (occurrence) => occurrence.uri.toString() !== utilKey,
+      );
 
-    const utilUri = await ensureUtilFileUri(first.uri);
-    const utilName = `dryBlock${simpleHash(cluster.id)}`;
-    const block = dedentBlock(first.text);
-
-    let utilExists = true;
-    let utilDocument: vscode.TextDocument | undefined;
-    try {
-      utilDocument = await vscode.workspace.openTextDocument(utilUri);
-    } catch {
-      utilExists = false;
-    }
-
-    const utilSnippet = `\nexport function ${utilName}(): void {\n${indentBlock(block, "  ")}\n}\n`;
-    const edit = new vscode.WorkspaceEdit();
-
-    if (!utilExists) {
-      edit.createFile(utilUri, { ignoreIfExists: true });
-      edit.insert(utilUri, new vscode.Position(0, 0), `// Generated by DRY\n${utilSnippet}`);
-    } else {
-      if (utilDocument && !utilDocument.getText().includes(`export function ${utilName}(`)) {
-        const utilEof = utilDocument.positionAt(utilDocument.getText().length);
-        edit.insert(utilUri, utilEof, utilSnippet);
-      }
-    }
-
-    const occurrencesByFile = new Map<string, DuplicateOccurrence[]>();
-    for (const occurrence of cluster.occurrences) {
-      const key = occurrence.uri.toString();
-      const bucket = getOrCreateOccurrences(occurrencesByFile, key);
-      bucket.push(occurrence);
-    }
-
-    for (const [fileKey, occurrences] of occurrencesByFile.entries()) {
-      const firstOccurrence = occurrences[0];
-      if (!firstOccurrence) {
-        continue;
+      if (outside.length === 0) {
+        throw new RefactorRefusal("all copies are already in the shared file");
       }
 
-      const uri = firstOccurrence.uri;
-      const document = await vscode.workspace.openTextDocument(uri);
+      let target = await prepareTarget(outside);
+      assertMovable(target);
+      const existing = findExistingFunction(utilText, target, isTypeScript);
 
-      for (const occurrence of [...occurrences].sort(compareByReverseRange)) {
-        const indent = computeIndent(document, occurrence.startLine);
-        edit.replace(uri, occurrence.range, `${indent}${utilName}();`);
+      if (!existing && outside.length < cluster.occurrences.length) {
+        target = await prepareTarget(cluster.occurrences);
+        assertMovable(target);
       }
 
-      if (fileKey === utilUri.toString()) {
-        continue;
+      const name =
+        existing ??
+        (await askFunctionName(`dryBlock${simpleHash(cluster.id)}`, [
+          utilText,
+          ...target.files.map((file) => file.document.getText()),
+        ]));
+      if (!name) {
+        return undefined;
       }
 
-      const importStatement = `import { ${utilName} } from "${toImportPath(uri, utilUri)}";\n`;
-      if (!document.getText().includes(importStatement.trim())) {
-        const offset = findImportInsertOffset(document.getText());
-        const pos = document.positionAt(offset);
-        edit.insert(uri, pos, offset > 0 ? `\n${importStatement}` : `${importStatement}\n`);
+      const count = target.files.reduce((sum, file) => sum + file.occurrences.length, 0);
+      const declaration = `export ${renderFunction(name, target, isTypeScript)}`;
+      const edit = new vscode.WorkspaceEdit();
+
+      if (!utilDocument) {
+        edit.createFile(utilUri, { ignoreIfExists: true });
+        edit.insert(utilUri, new vscode.Position(0, 0), `// Generated by DRY\n\n${declaration}`);
       }
-    }
 
-    const applied = await vscode.workspace.applyEdit(edit);
-    if (!applied) {
-      throw new Error("Unable to apply move-to-shared-util edit.");
-    }
+      for (const file of target.files) {
+        const { uri } = file.document;
 
-    vscode.window.showInformationMessage(
-      `DRY: Moved ${cluster.occurrences.length} duplicate blocks to shared util ${utilName}().`,
-    );
+        if (uri.toString() !== utilKey) {
+          const statement = `import { ${name} } from "${toImportPath(uri, utilUri)}";\n`;
+          const offset = file.analyzer.importOffset;
+          if (!file.document.getText().includes(statement.trim())) {
+            edit.insert(
+              uri,
+              file.document.positionAt(offset),
+              offset > 0 ? `\n${statement.trimEnd()}` : statement,
+            );
+          }
+        }
+
+        replaceOccurrences(edit, file, renderCall(name, target.plan));
+      }
+
+      if (utilDocument && !existing) {
+        edit.insert(utilUri, utilDocument.positionAt(utilText.length), `\n${declaration}`);
+      }
+
+      if (!(await vscode.workspace.applyEdit(edit))) {
+        throw new Error("Unable to apply move-to-shared-util edit.");
+      }
+
+      return `DRY: Moved ${count} duplicate blocks to ${name}().`;
+    }, this.reportError);
   }
 }
